@@ -36,7 +36,9 @@ class PollingConfig:
     amp_alive_threshold: float = 3.0     # frames within N s ⇒ amp considered "up"
     # Reopen the serial port after N s with no bytes at all (USB read-stall
     # recovery; keeps DTR/RTS; backs off to 60 s while silent). 0 = off.
-    stall_reopen: float = 15.0
+    # 2 s: a healthy amp is never silent that long (the poll runs every
+    # idle_interval and the RCU tick every 0.5 s), and a stall costs 2-3 s.
+    stall_reopen: float = 2.0
 
 
 @dataclass

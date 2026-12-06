@@ -106,6 +106,8 @@ _READ_TIMEOUT = 0.1
 
 # Stalled-read recovery (see module docstring).
 _STALL_REOPEN_MAX = 60.0   # backoff cap while the amp stays silent
+_POWER_HOLD = 6.0          # min reopen hold-off after a power click: the 1 s
+                           # DTR sequence + the amp's 3-4.5 s boot, with margin
 _WATCHDOG_TICK = 1.0       # seconds between stall checks
 _RECONNECT_DELAY = 3.0     # after a real serial error (unchanged behaviour)
 
@@ -189,7 +191,7 @@ class SerialHandler:
         self._last_byte_at: float = 0.0
 
         # Stalled-read recovery (see module docstring). Times are monotonic.
-        self._stall_after = float(getattr(polling_config, "stall_reopen", 15.0))
+        self._stall_after = float(getattr(polling_config, "stall_reopen", 2.0))
         self._opened_at: float = 0.0
         self._stall_hold_until: float = 0.0   # no stall reopen before this
         self._reopen_interval = self._stall_after
@@ -849,10 +851,13 @@ class SerialHandler:
     def note_power_action(self) -> None:
         """Called by PowerController before a power ON/OFF: a click means the
         amp is wanted now, so drop the backoff, but hold stall reopens off for
-        one stall period so the DTR sequence and the amp's 3-4.5 s boot are
-        never cut short by a reopen."""
+        one stall period, and at least ``_POWER_HOLD``, so the DTR sequence
+        and the amp's 3-4.5 s boot are never cut short by a reopen. (The
+        sequence holds the port for 1 s: a reopen inside it would put the
+        final DTR=1 on the closed handle.)"""
         self._reopen_interval = self._stall_after
-        self._stall_hold_until = time.monotonic() + self._stall_after
+        self._stall_hold_until = time.monotonic() + max(self._stall_after,
+                                                        _POWER_HOLD)
 
     async def _poll_loop(self) -> None:
         while self._running:
