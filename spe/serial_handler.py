@@ -37,6 +37,20 @@ plain close drops DTR (termios HUPCL), so ``_reopen_for_stall`` clears HUPCL
 before closing, the next open re-applies the old DTR/RTS levels, and HUPCL
 is set again so a service stop behaves as before. If HUPCL cannot be
 cleared, the reopen is skipped and the watchdog turns itself off.
+
+Stuck output (added 2026-12-06): a write only queues bytes in the kernel,
+and the USB driver sends them. When RF stopped the FTDI's write URB
+(``write_bulk_callback - urb stopped: -32``), the bytes never left, and
+``port.flush()`` (pyserial's ``tcdrain``, which has no timeout) blocked the
+event loop forever: WebSocket, HTTP and the TCP pass-through all froze until
+a restart. Writes therefore never wait for the bytes to leave. Instead the
+stall watchdog reopens the port, the same DTR-keeping way, when queued
+bytes make no progress for ``_OUT_STUCK_AFTER`` s. That is also the case
+``flush()`` was restored for in April 2026 ("writes accumulate and the
+driver wedges"). The close of such a port runs in its own thread, because
+the kernel waits up to ``closing_wait`` (30 s) for the bytes and usbserial
+has no ``flush_buffer`` to discard them. The next open runs in an executor,
+since it waits for that close.
 """
 
 from __future__ import annotations  # Allow PEP 604 unions (X | None) on Python 3.9
@@ -95,6 +109,19 @@ _STALL_REOPEN_MAX = 60.0   # backoff cap while the amp stays silent
 _WATCHDOG_TICK = 1.0       # seconds between stall checks
 _RECONNECT_DELAY = 3.0     # after a real serial error (unchanged behaviour)
 
+# Stuck-output recovery (see module docstring). A healthy FTDI sends a
+# 6-byte packet in a few ms, so queued bytes that have not moved for 2 s
+# mean the write side has stopped.
+_OUT_STUCK_AFTER = 2.0     # seconds
+_STOP_DRAIN = 0.5          # stop(): how long RCU_OFF may take to leave
+
+
+def _close_quietly(port) -> None:
+    try:
+        port.close()
+    except Exception:
+        pass
+
 
 def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:
     """True iff the caller runs on ``loop``'s thread."""
@@ -124,7 +151,9 @@ class SerialHandler:
       * The thread posts byte chunks to asyncio via ``call_soon_threadsafe``.
       * Writes are synchronous from asyncio (pyserial's Serial.write is
         fast) but guarded by ``self._write_lock`` (threading.Lock) so the
-        reader thread never sees a half-written packet.
+        reader thread never sees a half-written packet. They never wait
+        for the bytes to leave: a stalled USB write would freeze the loop.
+        The stall watchdog watches queued bytes for progress instead.
     """
 
     def __init__(
@@ -168,6 +197,15 @@ class SerialHandler:
         self._stall_reopen_pending = False    # reconnect now, not in 3 s
         self._preserve_lines: tuple | None = None   # (dtr, rts) for the next open
         self.stall_reopens = 0
+        # Stuck-output recovery: bytes write() accepted on the current port,
+        # and how many of them had left (written - out_waiting) when that
+        # number last moved or the queue was last seen empty.
+        self._bytes_written = 0
+        self._out_sent = 0
+        self._out_sent_at = 0.0
+        # Own backoff, as reads may keep working while writes stay stuck
+        # (bytes from the amp reset the silence backoff, not this one).
+        self._out_stuck_after = _OUT_STUCK_AFTER
         # Optional raw-byte capture for protocol investigation. When
         # serial.debug_raw_log is set in config.yaml, every chunk the
         # reader receives is appended as "<monotonic> <hex>\n" before
@@ -368,12 +406,26 @@ class SerialHandler:
     async def stop(self) -> None:
         self._running = False
         self._stop_reader.set()
-        if self._port and self._port.is_open:
+        port = self._port
+        if port and port.is_open:
             try:
                 self._safe_write(CMD_RCU_OFF)
             except Exception:
                 pass
+            # Give RCU_OFF a moment to leave, without blocking the loop.
+            await self._wait_drained(port, _STOP_DRAIN)
         self._teardown_port()
+
+    @staticmethod
+    async def _wait_drained(port, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                if not port.is_open or port.out_waiting <= 0:
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(0.01)
 
     def send_command(self, command: str) -> None:
         """Queue one command for the wire. Safe from any thread: an
@@ -421,24 +473,11 @@ class SerialHandler:
             f"at {self.serial_config.baudrate} baud..."
         )
         lines, self._preserve_lines = self._preserve_lines, None
-        if lines is None:
-            port = serial.Serial(
-                port=self.serial_config.port,
-                baudrate=self.serial_config.baudrate,
-                timeout=_READ_TIMEOUT,
-                write_timeout=1.0,
-            )
-        else:
-            # Stall reopen: open with the DTR/RTS levels the old handle had,
-            # so the amp's remote-power line does not move.
-            port = serial.Serial(
-                baudrate=self.serial_config.baudrate,
-                timeout=_READ_TIMEOUT,
-                write_timeout=1.0,
-            )
-            port.port = self.serial_config.port
-            port.dtr, port.rts = lines
-            port.open()
+        # Off the event loop: if the previous handle is still closing (the
+        # kernel waits for its unsent bytes, see _close_port), this open
+        # waits for it, and the dashboard must keep running meanwhile.
+        port = await asyncio.get_running_loop().run_in_executor(
+            None, self._make_port, lines)
         try:
             _set_hupcl(port, True)   # the default; undoes the stall path's clear
         except Exception as e:
@@ -448,6 +487,9 @@ class SerialHandler:
         self._buffer.clear()
         self._last_byte_at = 0.0
         self._opened_at = time.monotonic()
+        self._bytes_written = 0
+        self._out_sent = 0
+        self._out_sent_at = self._opened_at
         log("Serial connected")
 
         # Fire up the reader thread. Each thread gets its own stop event:
@@ -466,6 +508,47 @@ class SerialHandler:
         self._safe_write(CMD_REQUEST)
         self._safe_write(CMD_RCU_ON)
 
+    def _make_port(self, lines):
+        """Open the serial port (blocking; run in an executor)."""
+        if lines is None:
+            return serial.Serial(
+                port=self.serial_config.port,
+                baudrate=self.serial_config.baudrate,
+                timeout=_READ_TIMEOUT,
+                write_timeout=1.0,
+            )
+        # Stall reopen: open with the DTR/RTS levels the old handle had,
+        # so the amp's remote-power line does not move.
+        port = serial.Serial(
+            baudrate=self.serial_config.baudrate,
+            timeout=_READ_TIMEOUT,
+            write_timeout=1.0,
+        )
+        port.port = self.serial_config.port
+        port.dtr, port.rts = lines
+        port.open()
+        return port
+
+    @staticmethod
+    def _close_port(port) -> None:
+        """Close without blocking the event loop on bytes that can't leave.
+
+        With bytes still queued the kernel's close waits up to closing_wait
+        (30 s on usbserial) for them, and usbserial has no flush_buffer, so
+        tcflush can't discard them first. Such a close runs in a daemon
+        thread; a quiet port closes here as before."""
+        try:
+            if not port.is_open:
+                return
+            pending = port.out_waiting
+        except Exception:
+            pending = 0
+        if pending:
+            threading.Thread(target=_close_quietly, args=(port,),
+                             name="spe-serial-close", daemon=True).start()
+        else:
+            _close_quietly(port)
+
     def _teardown_port(self) -> None:
         """Close the port and signal the reader thread to exit. Idempotent."""
         self._connected = False
@@ -482,11 +565,7 @@ class SerialHandler:
         port = self._port
         self._port = None
         if port is not None:
-            try:
-                if port.is_open:
-                    port.close()
-            except Exception:
-                pass
+            self._close_port(port)
 
         # Don't join the reader thread here — we're potentially on the
         # same thread or need to avoid blocking the event loop. The
@@ -524,15 +603,12 @@ class SerialHandler:
         with self._write_lock:
             try:
                 logger.debug(f"Serial write: {payload.hex()}")
-                port.write(payload)
-                # flush() forces the kernel write buffer to drain. Without
-                # it, FTDI writes accumulate in the kernel queue and the
-                # driver eventually wedges (writes silently succeed at OS
-                # level but never reach the device). With the heartbeat
-                # throttled to 1.5 s and back-pressure above, flush()
-                # completes in microseconds; only a hardware-stuck device
-                # would block here, in which case we want the exception.
-                port.flush()
+                n = port.write(payload)
+                # No flush(): it is tcdrain, with no timeout, and a stalled
+                # USB write (RF, 2026-12-06) blocked it, and with it the
+                # whole event loop, forever. Bytes that pile up instead are
+                # caught by _output_stuck and recovered by a reopen.
+                self._bytes_written += n if isinstance(n, int) else len(payload)
             except (serial.SerialException, OSError) as e:
                 logger.warning(f"Serial write failed: {e}")
 
@@ -580,6 +656,11 @@ class SerialHandler:
             if not data:
                 # Timeout with no data — not an error, just continue.
                 continue
+            if stop.is_set():
+                # Told to stop during the read. A stuck port may still be
+                # closing in the background while the new one is open, so
+                # its last chunk must not reach the shared buffer.
+                return
             spurious_count = 0  # Real data flushes the glitch state.
             loop.call_soon_threadsafe(self._ingest_chunk, bytes(data))
 
@@ -593,11 +674,7 @@ class SerialHandler:
         self._stop_reader.set()
         # Closing the port makes any pending write raise, and the run loop
         # tasks will finish naturally.
-        try:
-            if port.is_open:
-                port.close()
-        except Exception:
-            pass
+        self._close_port(port)
 
     def _ingest_chunk(self, chunk: bytes) -> None:
         if not chunk:
@@ -673,11 +750,45 @@ class SerialHandler:
 
     async def _stall_watchdog(self) -> None:
         """Returns (ending ``_run_loop``, so ``start`` reconnects at once)
-        after closing a port that has been silent for ``stall_reopen`` s."""
+        after closing a port that has been silent for ``stall_reopen`` s, or
+        whose queued output has not moved for ``_out_stuck_after`` s.
+        ``stall_reopen: 0`` turns both off."""
         while self._running:
             await asyncio.sleep(_WATCHDOG_TICK)
-            if self._stall_due(time.monotonic()) and self._reopen_for_stall():
+            now = time.monotonic()
+            stuck = self._output_stuck(now)    # every tick: tracks progress
+            if (stuck and self._stall_after > 0
+                    and now >= self._stall_hold_until):
+                if self._reopen_for_stall(stuck):
+                    self._out_stuck_after = min(self._out_stuck_after * 2,
+                                                _STALL_REOPEN_MAX)
+                    return
+                continue
+            if self._stall_due(now) and self._reopen_for_stall():
                 return
+
+    def _output_stuck(self, now: float) -> Optional[str]:
+        """A reason to reopen when bytes queued for the amp have not moved
+        for _OUT_STUCK_AFTER s, else None. Progress is bytes written minus
+        bytes still queued, so a healthy port that is busy never counts."""
+        port = self._port
+        if port is None or not port.is_open:
+            return None
+        try:
+            waiting = int(port.out_waiting)
+        except Exception:
+            return None
+        sent = self._bytes_written - waiting
+        if waiting <= 0 or sent != self._out_sent:
+            if sent > self._out_sent:
+                self._out_stuck_after = _OUT_STUCK_AFTER   # writes flow again
+            self._out_sent, self._out_sent_at = sent, now
+            return None
+        stuck_for = now - self._out_sent_at
+        if stuck_for < self._out_stuck_after:
+            return None
+        return (f"Serial output stuck: {waiting} bytes to the amp unsent for "
+                f"{stuck_for:.0f} s (USB write stalled)")
 
     def _stall_due(self, now: float) -> bool:
         if self._stall_after <= 0:
@@ -687,23 +798,31 @@ class SerialHandler:
             return False
         return now - max(self._last_byte_at, self._opened_at) >= self._stall_after
 
-    def _reopen_for_stall(self) -> bool:
-        """Close the silent port without moving DTR/RTS; the next
-        ``_open_port`` re-applies the saved levels. False = skipped."""
+    def _reopen_for_stall(self, stuck: Optional[str] = None) -> bool:
+        """Close the silent (or, with ``stuck``, the stuck-output) port
+        without moving DTR/RTS; the next ``_open_port`` re-applies the
+        saved levels. False = skipped."""
         port = self._port
         now = time.monotonic()
         try:
             lines = (bool(port.dtr), bool(port.rts))
             _set_hupcl(port, False)
         except Exception as e:
+            what = ("output stuck" if stuck
+                    else f"silent for {self._stall_after:.0f} s")
             logger.error(
-                f"Serial silent for {self._stall_after:.0f} s but the port can't "
-                f"be reopened without dropping DTR ({e}); stall recovery off "
-                f"for this run. If the amp stays 'down', restart spe-remote."
+                f"Serial {what} but the port can't be reopened without "
+                f"dropping DTR ({e}); stall recovery off for this run. If the "
+                f"amp stays 'down', restart spe-remote."
             )
             self._stall_after = 0
             return False
-        if not self._in_stall:
+        if stuck:
+            logger.warning(
+                f"{stuck}; reopening the serial port (DTR={int(lines[0])} "
+                f"RTS={int(lines[1])} kept)."
+            )
+        elif not self._in_stall:
             self._in_stall = True
             since = (f"{now - self._last_byte_at:.0f} s" if self._last_byte_at
                      else "since the port opened")
@@ -743,19 +862,28 @@ class SerialHandler:
                 else self.polling_config.idle_interval
             )
             await asyncio.sleep(interval)
+            # stop() awaits RCU_OFF leaving; nothing may follow it.
+            if not self._running:
+                return
             if self._command_queue.empty():
                 self._safe_write(CMD_REQUEST)
 
     async def _command_loop(self) -> None:
         while self._running:
             cmd = await self._command_queue.get()
+            if not self._running:
+                return
             self._safe_write(cmd)
 
     async def _rcu_tick_loop(self) -> None:
         while self._running:
             await asyncio.sleep(_RCU_TICK_INTERVAL)
+            if not self._running:
+                return
             self._safe_write(CMD_RCU_OFF)
             await asyncio.sleep(_RCU_OFF_ON_GAP)
+            if not self._running:
+                return
             self._safe_write(CMD_RCU_ON)
 
     async def _quiet_flush_loop(self) -> None:
