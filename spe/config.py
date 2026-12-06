@@ -109,6 +109,23 @@ class UpdatesConfig:
 
 
 @dataclass
+class TcpPassthroughConfig:
+    """Raw-TCP pass-through of the amp's serial protocol
+    (spe/tcp_passthrough.py), for apps written for a directly attached amp.
+
+    Off unless a ``tcp:`` section turns it on. Not in the committed
+    config.yaml, for the reason ``updates:`` isn't: a deployed config.yaml
+    is tracked and rewritten in place, so a commit touching it can make that
+    install's ``git pull`` refuse. No authentication: whoever reaches the
+    port can send every amp command, power off included.
+    """
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 4002           # 4001 is the LP-100A server's
+    max_clients: int = 4
+
+
+@dataclass
 class AppConfig:
     serial: SerialConfig = field(default_factory=SerialConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
@@ -118,6 +135,7 @@ class AppConfig:
     tci: TciConfig = field(default_factory=TciConfig)
     radio: RadioConfig = field(default_factory=RadioConfig)
     updates: UpdatesConfig = field(default_factory=UpdatesConfig)
+    tcp: TcpPassthroughConfig = field(default_factory=TcpPassthroughConfig)
     log_level: str = "INFO"
 
 
@@ -281,6 +299,28 @@ def _as_bool(value, default: bool) -> bool:
     return default
 
 
+def _load_tcp(tcp: TcpPassthroughConfig, raw: dict) -> None:
+    """Fill ``tcp`` from the ``tcp:`` section. A bad port or max_clients
+    keeps the default with a warning rather than stopping the server."""
+    tcp.enabled = _as_bool(raw.get("enabled", False), default=False)
+    if raw.get("host") is not None:
+        tcp.host = str(raw["host"]).strip()
+    for key, lo, hi in (("port", 1, 65535), ("max_clients", 1, 64)):
+        if key not in raw:
+            continue
+        try:
+            value = int(raw[key])
+        except (TypeError, ValueError):
+            value = None
+        if value is None or isinstance(raw[key], bool) or not lo <= value <= hi:
+            logger.warning(
+                f"tcp.{key}: {raw[key]!r} is not a number in {lo}-{hi}; "
+                f"using {getattr(tcp, key)}"
+            )
+            continue
+        setattr(tcp, key, value)
+
+
 def load_config(path: str = "config.yaml") -> AppConfig:
     config = AppConfig()
     config_path = Path(path)
@@ -337,6 +377,9 @@ def load_config(path: str = "config.yaml") -> AppConfig:
         if isinstance(raw.get("updates"), dict):
             config.updates.check = _as_bool(
                 raw["updates"].get("check", True), default=True)
+
+        if isinstance(raw.get("tcp"), dict):
+            _load_tcp(config.tcp, raw["tcp"])
 
         if "logging" in raw:
             config.log_level = raw["logging"].get("level", "INFO")

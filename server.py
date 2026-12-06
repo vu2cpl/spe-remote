@@ -112,6 +112,23 @@ def main() -> None:
         serial_handler=serial_handler,
     )
 
+    # Optional raw-TCP pass-through of the amp's own protocol (tcp: section,
+    # off by default) for apps written for a directly attached amp. Answers
+    # status requests from the handler's cache and forwards commands through
+    # send_command, so the serial port keeps a single owner.
+    tcp_passthrough = None
+    if config.tcp.enabled:
+        from spe.tcp_passthrough import TcpPassthroughServer
+        tcp_passthrough = TcpPassthroughServer(
+            serial_handler,
+            host=config.tcp.host,
+            port=config.tcp.port,
+            max_clients=config.tcp.max_clients,
+            amp_alive_threshold=config.polling.amp_alive_threshold,
+            power_controller=power_controller,
+        )
+        serial_handler.add_rcu_listener(tcp_passthrough.on_rcu_frame)
+
     # Optional radio control for orchestrated TUNE + band sweep. The
     # RadioController drives the rig chosen by radio.kind — a FlexRadio
     # 6000 over SmartSDR ("flex") or an ExpertSDR3/SunSDR over TCI
@@ -165,6 +182,17 @@ def main() -> None:
     logger.info(f"Serial port: {config.serial.port} @ {config.serial.baudrate} baud")
 
     loop = asyncio.get_event_loop()
+
+    if tcp_passthrough is not None:
+        try:
+            loop.run_until_complete(tcp_passthrough.start())
+        except OSError as e:
+            # The dashboard and every WebSocket client still work without it.
+            logger.error(
+                f"Raw TCP pass-through could not listen on "
+                f"{config.tcp.host}:{config.tcp.port}: {e}; running without it"
+            )
+            tcp_passthrough = None
 
     # Graceful shutdown
     def shutdown(sig, frame):
@@ -225,6 +253,14 @@ def main() -> None:
                 loop.run_until_complete(radio_controller.disconnect())
             except Exception:
                 logger.exception("Error while closing radio connection")
+
+        # Close the raw-TCP clients before the serial port, so none of them
+        # queues a command into a handler that is going away.
+        if tcp_passthrough is not None:
+            try:
+                loop.run_until_complete(tcp_passthrough.stop())
+            except Exception:
+                logger.exception("Error while stopping raw TCP pass-through")
 
         # Make a best-effort to stop serial handler and close resources
         try:

@@ -14,7 +14,8 @@ used here never hits that code path, so the port stays up even under the
 full RCU stream.
 
 Parses two response types on the same byte stream:
-  * CSV status frames (``AA AA AA`` + CNT=0x43 + 67 bytes + checksum + CRLF)
+  * CSV status frames (``AA AA AA`` + CNT=0x43 + 67 bytes + checksum +
+    ``, CR LF`` on a live 1.5K-FA, 76 bytes in all; plain CRLF also taken)
   * RCU LCD display frames (``AA AA AA`` + type=0x6A + variable payload,
     terminated by the next sync or a quiet period)
 
@@ -79,6 +80,10 @@ _RCU_QUIET_FLUSH = 0.3    # seconds
 
 # Cap the receive buffer to prevent unbounded growth on a stuck parser.
 _MAX_BUFFER = 4096
+
+# What _consume_rcu_frame / _flush_open_rcu_frame strip off an RCU frame;
+# raw listeners get it back so they see the bytes exactly as the amp sent.
+_RCU_HEADER = b"\xAA\xAA\xAA" + bytes([RESP_RCU_TYPE])
 
 # Blocking serial read timeout. Balances responsiveness against CPU churn
 # in the reader thread. 100 ms is plenty — chunks arrive as fast as the
@@ -189,6 +194,13 @@ class SerialHandler:
         # presence heartbeat would flip to serial:"down" even though the
         # amp is fine. Exposed via ``last_rcu_age``.
         self._last_rcu_at: float = 0.0
+        # The last CSV frame that parsed cleanly, exactly as the amp sent it
+        # (sync to LF: 76 bytes on a 1.5K-FA). The raw-TCP pass-through replays it
+        # to its clients' status requests. Exposed via ``last_csv_frame``.
+        self._last_csv_raw: bytes | None = None
+        # Called with each whole RCU frame (header included). Separate from
+        # on_rcu_frame, which gets the payload only (the WebSocket contract).
+        self._rcu_listeners: list = []
         # Last broadcast op_status — used to log transitions at WARNING
         # so unexpected Oper↔Stby flips during TX (typical RF-on-FTDI
         # corruption signature) show up in journald without DEBUG noise.
@@ -282,6 +294,21 @@ class SerialHandler:
         this: the FTDI port stays open while the amp is powered off.
         """
         return min(self.last_state_age, self.last_rcu_age) < threshold
+
+    @property
+    def last_csv_frame(self) -> Optional[bytes]:
+        """The most recent CSV status frame that parsed cleanly, byte for byte
+        as the amp sent it (``AA AA AA 43`` … ``2C 0D 0A``, 76 bytes on a
+        1.5K-FA). ``None`` until the first one. Not cleared when the amp goes quiet: pair it with
+        :meth:`amp_alive` to decide whether it may still be served."""
+        return self._last_csv_raw
+
+    def add_rcu_listener(self, callback: Callable[[bytes], None]) -> None:
+        """Call ``callback`` with every RCU frame the amp emits, whole:
+        ``AA AA AA 6A`` + payload, exactly as received. Runs on the asyncio
+        loop; an exception in one listener is logged and does not stop the
+        others or ``on_rcu_frame``."""
+        self._rcu_listeners.append(callback)
 
     @property
     def last_tune_active(self) -> bool:
@@ -758,12 +785,25 @@ class SerialHandler:
         return None
 
     def _consume_csv_frame(self) -> bool:
-        """CSV: 3 sync + 1 CNT + 67 data + 2 checksum + 2 CRLF = 75 bytes."""
+        """CSV: 3 sync + 1 CNT + 67 data + 2 checksum, then the terminator.
+
+        The terminator seen on a live 1.5K-FA (2026-12-06) is ``, CR LF``
+        (2C 0D 0A), so that frame is 76 bytes; a plain ``CR LF`` makes it
+        75. Both are taken whole, because ``last_csv_frame`` must be the
+        exact bytes the amp sent. The LF is only taken if it is one, so a
+        frame that ends early can't swallow the next frame's sync.
+        """
         length = self._buffer[3]
         total = 3 + 1 + length + 2 + 2
         if len(self._buffer) < total:
             return False
-        payload = bytes(self._buffer[4:4 + length])
+        if self._buffer[total - 2:total] == b",\r":
+            if len(self._buffer) == total:
+                return False            # wait for the LF
+            if self._buffer[total] == 0x0A:
+                total += 1
+        raw = bytes(self._buffer[:total])
+        payload = raw[4:4 + length]
         del self._buffer[:total]
         try:
             line = payload.decode("ascii", errors="replace")
@@ -838,6 +878,7 @@ class SerialHandler:
 
                 self._state = state
                 self._last_state_at = time.monotonic()
+                self._last_csv_raw = raw
                 self.on_state_update(state)
         except Exception as e:
             logger.warning(f"CSV parse failed: {e}")
@@ -882,9 +923,15 @@ class SerialHandler:
         # surfaces it to all WS clients.
         if len(payload) > 4:
             self._last_tune_active = (payload[4] & 0x40) == 0
-        if not self.on_rcu_frame:
-            return
-        try:
-            self.on_rcu_frame(payload)
-        except Exception as e:
-            logger.warning(f"RCU frame emit failed: {e}")
+        if self.on_rcu_frame:
+            try:
+                self.on_rcu_frame(payload)
+            except Exception as e:
+                logger.warning(f"RCU frame emit failed: {e}")
+        if self._rcu_listeners:
+            frame = _RCU_HEADER + payload
+            for listener in list(self._rcu_listeners):
+                try:
+                    listener(frame)
+                except Exception as e:
+                    logger.warning(f"RCU listener failed: {e}")
