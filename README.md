@@ -16,6 +16,7 @@ A modern Python 3 remote control server for **SPE Expert** HF amplifiers (1.3K-F
 - **Self-contained** — single process serves both WebSocket API and web UI (no Apache/Nginx needed)
 - **Multi-client** — multiple browsers/devices can monitor the amplifier simultaneously
 - **Mixed-client broadcast** — text JSON for browsers, binary frames for RCU-capable clients, same socket
+- **Raw-TCP pass-through (optional)** — apps written for a directly attached amp (AetherSDR in ser2net raw mode, SPE's own software through a virtual COM port) connect to port 4002 and speak the amp's binary protocol. The server answers them from its own polls and forwards their commands, so the serial port keeps one owner and every WebSocket client keeps working — see [Raw TCP Pass-through](#raw-tcp-pass-through)
 - **Real-time gauges** — SWR, drain current, PA temperature, voltage with canvas-based arc gauges
 - **Responsive** — works on desktop, tablet, and mobile
 - **Auto-reconnect** — WebSocket and serial both reconnect automatically on failure
@@ -66,6 +67,7 @@ The Python server is the **only** process that opens `/dev/ttyUSB0`. Every UI on
 - Browser: served from the Pi at `http://<pi>:8888/` — no install.
 - Node-RED: import `docs/nodered-spe-ws-flow.json` (see [Node-RED Integration](#node-red-integration)).
 - MacExpert: native macOS app — uses the same WebSocket, plus the binary RCU LCD mirror.
+- Apps written for a direct serial link (AetherSDR, SPE's own software): the optional [raw-TCP pass-through](#raw-tcp-pass-through) on port 4002, which speaks the amp's own protocol.
 
 ## Web Interface
 
@@ -167,6 +169,16 @@ flex:
 updates:
   check: true             # ask GitHub once a day for a newer release (dashboard banner); never auto-updates
 
+# Optional — off when this section is absent. The amp's own protocol on a raw
+# TCP port, for apps written for a direct serial link. NO authentication.
+# See "Raw TCP Pass-through" below.
+tcp:
+  enabled: false
+  host: "0.0.0.0"         # listen address; 127.0.0.1 or one LAN address to narrow it
+  port: 4002              # the LP-100A server uses 4001
+  max_clients: 4          # connections over this are closed at once
+  allow_power_off: false  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)
+
 logging:
   level: INFO
 ```
@@ -267,6 +279,10 @@ login and a cross-origin refusal. Node-RED on the Pi keeps using
 steps, a tested Caddyfile and troubleshooting are in
 [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md).
 
+The optional [raw-TCP pass-through](#raw-tcp-pass-through) is not behind that
+login: it is a plain TCP port with no authentication. If you turn it on, keep
+it to a trusted network or firewall it.
+
 ## Orchestrated TUNE and Band Sweep
 
 spe-remote can drive a transmit rig to key a clean carrier while the SPE's ATU sweeps. Set `radio.kind` in `config.yaml` to pick the backend — `flex` (FlexRadio over SmartSDR), `tci` (Expert Electronics SunSDR / ExpertSDR3 over TCI), or `none` — and it exposes these additional WebSocket commands that any client (MacExpert, browser dashboard, Node-RED) can call:
@@ -355,6 +371,55 @@ The sub-band centers come from the SPE 1.5K-FA User Manual rev 3.2, Section 19 �
 - **Tunes in CW regardless of the operating mode.** The slice is switched to CW for the duration of the tune (and the original mode restored with the VFO afterwards): CW keys its carrier exactly on the dial freq, while DIGU/DIGL (and RTTY) carry a TX offset that, near a band edge, pushes the actual carrier out of band — where the Flex refuses to key and the cycle fails. Operator-observed on DIGU; automated from their own workaround ("switch to CW and tune").
 - **Ethernet interlock not used.** SmartSDR's `interlock create type=AMP` is rejected by older firmware (1.4.0.0 in our test rig); direct `transmit tune on` works fine without it. Re-evaluate when newer firmware is in play.
 
+## Raw TCP Pass-through
+
+Some apps can only talk to an SPE Expert over its serial port: AetherSDR's SPE support, SPE's own Windows software, and anything else written for a directly attached amp. They can't share the port with spe-remote, and they don't speak its WebSocket. With the pass-through on, such an app connects to `tcp://<pi>:4002` and speaks the amp's own binary protocol there, as it would on the serial line. It behaves as if the amp were attached, while spe-remote stays the only process that opens the serial port. The dashboard, Node-RED and MacExpert keep working alongside it.
+
+No client byte ever reaches the amp. spe-remote reads each command packet a client sends and acts on what it means:
+
+| Client sends | spe-remote does |
+|---|---|
+| `55 55 55 01 90 90` (REQUEST status) | **Answers from cache**: sends the last CSV status frame the amp sent in reply to spe-remote's own polls, verbatim (`AA AA AA 43` … checksum `2C 0D 0A`, 76 bytes from a 1.5K-FA). While the amp is not replying it sends **nothing**, as an amp that is off would. Never forwarded. |
+| `55 55 55 01 80 80` / `55 55 55 01 81 81` (RCU on / off) | Starts / stops sending this client the RCU LCD frames (`AA AA AA 6A` + payload, verbatim) that spe-remote already pulls from the amp every 0.5 s. Never forwarded. |
+| Any other command packet the amp knows (`protocol.COMMANDS`: OPERATE, TUNE, BAND ±, ANT, INPUT, POWER, L/C ±, DISPLAY, SET, arrows, backlight, SWITCH OFF …) | **Forwarded**: queued with `send_command`, the same path a WebSocket command takes, so it can't collide with the polls on the wire. SWITCH OFF is **refused** unless `tcp.allow_power_off: true`, and then goes through the same power controller as the WebSocket's `power_off`. OPERATE and TUNE are **refused** while an orchestrated tune or sweep is running. Logged at INFO as `Raw TCP command from <ip:port>: <name>`; each refusal is one WARNING line naming the client. |
+| Anything else (bad checksum, CNT other than 1, unknown codes, telnet / RFC 2217 negotiation, noise) | Dropped. The next `55 55 55` starts a fresh packet. |
+
+What a client sees:
+
+- **Fresh data at spe-remote's cadence.** The amp is polled once a second in RX / STANDBY and five times a second in TX (`polling.idle_interval` / `tx_interval`). A client that polls faster gets the same frame repeated until the next one comes in; its polls add nothing on the wire. Several requests that arrive together (after a network hiccup) get one reply.
+- **Silence when the amp is off.** "Replying" means a CSV or RCU frame within `polling.amp_alive_threshold`, the same rule as the WebSocket's `serial: "up"`. The last frame is still served in STANDBY, where the amp slows its CSV replies but RCU frames keep proving it is on.
+- **No Power ON.** Power ON needs the DTR line, which a TCP connection doesn't carry. Use the dashboard or any WebSocket client (`power_on`). An app's own DTR power-on does nothing here.
+- **No Power OFF by default.** Because a TCP app can't switch the amp back on, its SWITCH OFF is refused unless `tcp.allow_power_off: true`.
+- **No fighting a sweep.** While the dashboard runs a tune or band sweep, OPERATE and TUNE from TCP are refused. Status requests are still answered.
+- **Vanished clients are dropped.** Accepted connections use TCP keepalive (first probe after 60 s idle, then every 10 s, 3 tries), so a peer that sleeps or drops off Wi-Fi without closing frees its `max_clients` slot after about 90 s.
+
+Turn it on with a `tcp:` section in `config.yaml` (absent means off), then `sudo systemctl restart spe-remote`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tcp.enabled` | `false` | Listen at all |
+| `tcp.host` | `0.0.0.0` | Listen address: all interfaces, or `127.0.0.1` / one LAN address |
+| `tcp.port` | `4002` | TCP port (the LP-100A server uses 4001) |
+| `tcp.max_clients` | `4` | Connections over this are closed straight away and logged as `Raw TCP: refusing …` |
+| `tcp.allow_power_off` | `false` | Forward a client's SWITCH OFF (`0x0A`). Off: it is refused and logged |
+
+The log shows `Raw TCP pass-through listening on …` at start and one line per client connect / disconnect. To check it from another machine, ask for one status frame. REQUEST is the only safe probe: every other code acts on the amp (`0x0D` toggles OPERATE, `0x09` starts the ATU, `0x0A` switches it off).
+
+```bash
+printf '\x55\x55\x55\x01\x90\x90' | nc -w 1 <pi> 4002 | xxd
+# 76 bytes: aaaa aa43 … 2c0d 0a   (nothing at all while the amp is off)
+```
+
+**Client setups.** Point the app at `<pi>:4002` in **raw** mode, never telnet or RFC 2217. In those modes it sends negotiation bytes that are dropped, and it may wait for replies that never come.
+
+- **AetherSDR:** in its SPE settings choose the ser2net (network) connection, host `<pi>`, port `4002`, raw.
+- **Windows apps:** a virtual COM port driver that maps a COM port to a TCP client (for example com0com + hub4com, or HW Virtual Serial Port), in raw mode.
+- **macOS apps:** a Virtual Serial Port Controller pair bridged by SDC COM-Spider in **TCP-C** mode. The setup is described, and was tested end to end with the LP-100A, in the [LP-100A-Server README](https://github.com/VU3ESV/LP-100A-Server/blob/feat/raw-tcp-emulation/README.md#macos-virtual-port-pair--sdc-com-spider). Three gotchas carry over. Port B's type is chosen in the port list (TCP-C; *N/A* leaves it unconnected). «as Server» routes replies; it does not make a TCP server. Leave *Send DTR/RTS to* unticked, and power the amp on from the dashboard. Tested end to end with SDR Workbench 1.3.5 and its built-in SPE Expert support on a 1.5K-FA: status, the LCD screen and OPERATE all work. COM-Spider does not reconnect after spe-remote restarts, so reconnect it by hand.
+
+**Security.** There is no authentication. Anyone who can reach the port can send every amp command, OPERATE and TUNE included, and SWITCH OFF too with `tcp.allow_power_off: true`. Otherwise that is the same reach as the WebSocket, but it is **not** behind the Caddy login from [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md). Leave it off unless you need it, and keep it to a trusted LAN (bind `tcp.host` to one interface, or firewall the port).
+
+The design follows VU3ESV's raw-TCP emulation for the LP-100A wattmeter server ([VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)): answer from cache, forward intent, never bytes.
+
 ## SPE Serial Protocol
 
 Based on the **SPE Application Programmer's Guide Rev 1.1** for Expert 1.3K-FA / 1.5K-FA / 2K-FA.
@@ -404,7 +469,7 @@ The amp multiplexes two response types on the same byte stream. Both are framed 
 
 | Marker | Type       | Length | Description |
 |--------|------------|--------|-------------|
-| 0x43   | CSV status | 67 bytes + checksum + CRLF | ASCII comma-separated status string (see below) |
+| 0x43   | CSV status | 67 bytes + 2-byte checksum + `, CR LF` (76 bytes in all from a 1.5K-FA) | ASCII comma-separated status string (see below). The checksum is the sum of the 67 bytes, low byte first |
 | 0x6A   | RCU frame  | Variable  | Proprietary binary LCD display payload; ends at next sync or quiet period |
 
 The serial handler parses both inline, dispatching CSV frames to `on_state_update` and RCU frames to `on_rcu_frame`.
@@ -564,6 +629,7 @@ spe-remote/
 │   ├── power_control.py           # Power on (DTR) / off (0x0A) controller
 │   ├── serial_handler.py          # Thread reader + asyncio writer, CSV+RCU framing
 │   ├── websocket_handler.py       # Multi-client text+binary broadcast + keepalive
+│   ├── tcp_passthrough.py         # Optional raw-TCP port speaking the amp's own protocol
 │   └── app.py                     # Tornado app, no-cache static handler, /api/update
 ├── web/                           # Bundled browser dashboard (text JSON only)
 │   ├── index.html
@@ -767,6 +833,7 @@ The dashboard's new-release banner reads the server's cached release check from 
 | RCU frames never arrive | Check the companion client actually reads binary WebSocket messages; the browser dashboard doesn't |
 | Server doesn't exit on Ctrl+C | Should never happen with the new shutdown handler — if it does, check for a hung serial read and file an issue |
 | MacExpert can't send commands | Verify `wsCommandName` enum in Swift matches `COMMANDS` keys in `spe/protocol.py` |
+| Raw-TCP app connects but gets no data | Expected while the amp is off: requests go unanswered then. Otherwise check the app is in **raw** mode (not telnet / RFC 2217), the log has `Raw TCP pass-through listening on …` (`tcp.enabled: true`) and no `Raw TCP: refusing …` (raise `tcp.max_clients`), and the firewall allows the port (`sudo ufw allow 4002/tcp`) |
 | New-release banner never shows | It only appears when GitHub has a release newer than the running version. Check `updates.check` isn't `false` and the version has no `dev` in it (development versions never check by themselves), `curl http://<pi>:8888/api/update`, and set `logging.level: DEBUG` to see the `Update check` lines (a failed check is only logged at DEBUG, and retried an hour later) |
 
 ## Credits
@@ -774,6 +841,7 @@ The dashboard's new-release banner reads the server's cached release check from 
 - **Original script**: [OH2GEK](https://github.com/oh2gek/SPE-1.3-2K-FA-Remote-server) — Python 2 server with WebSocket interface for SPE amplifiers
 - **Modernized version**: VU2CPL — Python 3 port with async I/O, multi-client support, power on/off, full SPE protocol, RCU LCD mirror, threaded serial reader, built-in web client, and responsive UI
 - **Native macOS companion app**: MacExpert — Swift client that decodes RCU binary frames to render a pixel-accurate LCD mirror, shares the WebSocket command contract with the bundled web client
+- **Raw-TCP pass-through**: VU3ESV — the design follows VU3ESV's raw-TCP emulation in [VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)
 - **Protocol reference**: SPE Application Programmer's Guide Rev 1.1 for Expert 1.3K-FA / 2K-FA (RCU commands reverse-engineered from KTerm)
 
 ## License
