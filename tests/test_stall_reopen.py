@@ -28,6 +28,7 @@ import spe.serial_handler as sh_mod  # noqa: E402
 STALL = 0.3
 sh_mod._WATCHDOG_TICK = 0.05
 sh_mod._STALL_REOPEN_MAX = 1.2
+sh_mod._POWER_HOLD = 1.0       # stands in for 6 s; longer than STALL on purpose
 
 EVENTS = []          # ("hupcl", n, on) / ("close", n) / ("open", n, dtr, rts)
 _real_set_hupcl = sh_mod._set_hupcl
@@ -188,12 +189,16 @@ async def scenario_silent_backs_off_and_power_holds():
     # Every reopen kept the default lines (DTR=1 RTS=1): no DTR edge.
     assert all(e[2:] == (True, True) for e in EVENTS if e[0] == "open"), EVENTS
 
-    # Power ON click: backoff reset, but no reopen during the hold-off.
+    # Power ON click: backoff reset, but no reopen during the hold-off, even
+    # though the booting amp stays silent for longer than stall_reopen: the
+    # hold-off is at least _POWER_HOLD, not one stall period.
     h.note_power_action()
     n = h.stall_reopens
+    await asyncio.sleep(sh_mod._POWER_HOLD * 0.8)
+    assert h.stall_reopens == n, "reopened inside the power hold-off"
     amp.powered = True
-    await asyncio.sleep(STALL * 0.8)
-    assert h.stall_reopens == n
+    await asyncio.sleep(0.5)
+    assert h.stall_reopens <= n + 1, h.stall_reopens
     await finish(h, task)
 
 

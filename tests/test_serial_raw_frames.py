@@ -232,6 +232,7 @@ import threading    # noqa: E402
 async def _send_from_thread():
     h, _, _ = make()
     h._loop = asyncio.get_running_loop()
+    h._port = SimpleNamespace(is_open=True)   # the port is up
     got = asyncio.ensure_future(h._command_queue.get())
     t = threading.Thread(target=h.send_command, args=("power_off",))
     t.start()
@@ -244,6 +245,14 @@ async def _send_from_thread():
           cmd is not None and cmd[-2:] == b"\x0A\x0A", repr(cmd))
     h.send_command("oper")           # on the loop: queued directly
     check("9 on-loop send_command queues at once", h._command_queue.qsize() == 1)
+    h._port = None                   # reconnecting / mid stall reopen
+    h.send_command("oper")
+    t = threading.Thread(target=h.send_command, args=("power_off",))
+    t.start()
+    t.join()
+    await asyncio.sleep(0.05)
+    check("9 with no port, commands are dropped, not queued for later",
+          h._command_queue.qsize() == 1, str(h._command_queue.qsize()))
 
 
 asyncio.run(_send_from_thread())
