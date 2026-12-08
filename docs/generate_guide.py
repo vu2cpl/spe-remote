@@ -128,7 +128,7 @@ def build_pdf(output_path):
     story.append(Spacer(1, 40))
 
     info_data = [
-        ["Version", "3.0.4 (tells a new client at once whether the amp is on)"],
+        ["Version", "3.1.0 (raw-TCP pass-through; survives a stalled USB write)"],
         ["Platform", "Raspberry Pi / Linux / macOS"],
         ["Interface", "Web browser + MacExpert native"],
         ["Connection", "USB / RS-232 Serial"],

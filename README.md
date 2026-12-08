@@ -843,7 +843,8 @@ The dashboard's new-release banner reads the server's cached release check from 
 - **Original script**: [OH2GEK](https://github.com/oh2gek/SPE-1.3-2K-FA-Remote-server) — Python 2 server with WebSocket interface for SPE amplifiers
 - **Modernized version**: VU2CPL — Python 3 port with async I/O, multi-client support, power on/off, full SPE protocol, RCU LCD mirror, threaded serial reader, built-in web client, and responsive UI
 - **Native macOS companion app**: MacExpert — Swift client that decodes RCU binary frames to render a pixel-accurate LCD mirror, shares the WebSocket command contract with the bundled web client
-- **Raw-TCP pass-through**: VU3ESV — the design follows VU3ESV's raw-TCP emulation in [VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)
+- **Raw-TCP pass-through**: Vinod VU3ESV/LB9KJ — the design follows his raw-TCP emulation in [VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)
+- **Contributions**: Vinod VU3ESV/LB9KJ — the interactive configurator and update flow, Flex on-demand connect, multi-radio SunSDR/TCI tune, the cross-origin WebSocket fix, the Caddy TLS guide, the raw-TCP pass-through and the write-stall freeze fix (PRs #1–#8)
 - **Protocol reference**: SPE Application Programmer's Guide Rev 1.1 for Expert 1.3K-FA / 2K-FA (RCU commands reverse-engineered from KTerm)
 
 ## License
