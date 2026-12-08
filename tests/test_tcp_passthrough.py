@@ -8,7 +8,9 @@ cache, bursts coalesced, silence when there is no frame or the amp is not
 alive, every command forwarded exactly once (and REQUEST / RCU never),
 noise and telnet negotiation dropped with resync, RCU fan-out and its
 subscription, a stuck RCU client dropped, power_off through the
-PowerController, max_clients, and stop().
+PowerController (only with allow_power_off; refused and logged by default),
+OPERATE / TUNE refused while a tune cycle runs, TCP keepalive on accepted
+sockets, max_clients, and stop().
 """
 import asyncio
 import logging
@@ -76,6 +78,11 @@ class FakeHandler:
             callback(frame)
 
 
+class FakeTune:
+    def __init__(self):
+        self.is_running = False
+
+
 class FakePower:
     def __init__(self):
         self.off_calls = 0
@@ -97,14 +104,16 @@ RCU = b"\xAA\xAA\xAA\x6A" + bytes(range(1, 90))
 PKT = {name: packet for name, packet in COMMANDS.items()}
 
 
-async def make(max_clients=4, alive=True, frame=FRAME, power=None):
+async def make(max_clients=4, alive=True, frame=FRAME, power=None,
+               allow_power_off=True, tune=None):
     handler = FakeHandler()
     handler.last_csv_frame = frame
     if alive:
         handler.last_state_age = 0.5
     server = tp.TcpPassthroughServer(
         handler, host="127.0.0.1", port=0, max_clients=max_clients,
-        amp_alive_threshold=THRESHOLD, power_controller=power)
+        amp_alive_threshold=THRESHOLD, power_controller=power,
+        allow_power_off=allow_power_off, tune_orchestrator=tune)
     handler.add_rcu_listener(server.on_rcu_frame)
     await server.start()
     return server, handler
@@ -259,6 +268,92 @@ async def t4b_power_off_through_power_controller():
           power.off_calls == 1, str(power.off_calls))
     check("t4b and not to send_command", handler.commands == ["oper"],
           str(handler.commands))
+    await close(w)
+    await server.stop()
+
+
+async def t4c_power_off_refused_by_default():
+    power = FakePower()
+    handler = FakeHandler()
+    handler.last_csv_frame = FRAME
+    handler.last_state_age = 0.5
+    server = tp.TcpPassthroughServer(       # no allow_power_off: the default
+        handler, host="127.0.0.1", port=0, amp_alive_threshold=THRESHOLD,
+        power_controller=power)
+    await server.start()
+    r, w = await connect(server)
+    w.write(PKT["power_off"] + PKT["display"])
+    await wait_until(lambda: handler.commands == ["display"])
+    await asyncio.sleep(0.05)
+    check("t4c power_off refused by default: PowerController not called",
+          power.off_calls == 0, str(power.off_calls))
+    check("t4c and not sent either", handler.commands == ["display"],
+          str(handler.commands))
+    check("t4c refusal logged once, naming the client",
+          sum(1 for rec in LOG.records
+              if "power_off refused" in rec.getMessage()
+              and "127.0.0.1:" in rec.getMessage()) == 1)
+    await close(w)
+    await server.stop()
+
+    server, handler = await make(power=None, allow_power_off=False)
+    r, w = await connect(server)
+    w.write(PKT["power_off"] + PKT["left"])
+    await wait_until(lambda: handler.commands == ["left"])
+    await asyncio.sleep(0.05)
+    check("t4c refused without a PowerController too (never send_command)",
+          handler.commands == ["left"], str(handler.commands))
+    await close(w)
+    await server.stop()
+
+
+async def t4d_tune_conflicts_refused():
+    tune = FakeTune()
+    server, handler = await make(tune=tune)
+    r, w = await connect(server)
+    tune.is_running = True
+    before = len(LOG.records)
+    w.write(PKT["oper"] + PKT["tune"] + PKT["display"])
+    await wait_until(lambda: handler.commands == ["display"])
+    await asyncio.sleep(0.05)
+    check("t4d OPERATE and TUNE refused while a tune runs; others pass",
+          handler.commands == ["display"], str(handler.commands))
+    refused = [rec for rec in LOG.records[before:]
+               if "refused while a tune cycle is running" in rec.getMessage()]
+    check("t4d one WARNING line per refused command",
+          len(refused) == 2 and all(rec.levelno == logging.WARNING
+                                     for rec in refused), str(len(refused)))
+    w.write(CMD_REQUEST)
+    data = await asyncio.wait_for(r.readexactly(len(FRAME)), 1.0)
+    check("t4d REQUEST still answered during the tune", data == FRAME)
+    tune.is_running = False
+    w.write(PKT["oper"] + PKT["tune"])
+    await wait_until(lambda: len(handler.commands) == 3)
+    check("t4d after the tune: forwarded again",
+          handler.commands == ["display", "oper", "tune"], str(handler.commands))
+    await close(w)
+    await server.stop()
+
+
+async def t4e_keepalive():
+    server, _ = await make()
+    r, w = await connect(server)
+    await wait_until(lambda: server.client_count == 1)
+    client = next(iter(server._clients))
+    sock = client.writer.get_extra_info("socket")
+    check("t4e SO_KEEPALIVE set on the accepted socket",
+          sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0)
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(
+        socket, "TCP_KEEPALIVE", 0x10 if sys.platform == "darwin" else None)
+    if idle is not None:
+        check("t4e keepalive idle time set",
+              sock.getsockopt(socket.IPPROTO_TCP, idle) == tp._KEEPALIVE_IDLE)
+    if hasattr(socket, "TCP_KEEPCNT"):
+        check("t4e keepalive probe count set",
+              sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT)
+              == tp._KEEPALIVE_COUNT)
+    tp._set_keepalive(None)                 # no socket: a no-op, no raise
+    check("t4e _set_keepalive(None) is a no-op", True)
     await close(w)
     await server.stop()
 
@@ -437,6 +532,9 @@ async def main():
     await t3_silence()
     await t4_commands_forwarded()
     await t4b_power_off_through_power_controller()
+    await t4c_power_off_refused_by_default()
+    await t4d_tune_conflicts_refused()
+    await t4e_keepalive()
     await t5_noise_dropped()
     await t6_rcu_fanout()
     await t6b_stuck_rcu_client_dropped()

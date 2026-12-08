@@ -117,12 +117,15 @@ class TcpPassthroughConfig:
     config.yaml, for the reason ``updates:`` isn't: a deployed config.yaml
     is tracked and rewritten in place, so a commit touching it can make that
     install's ``git pull`` refuse. No authentication: whoever reaches the
-    port can send every amp command, power off included.
+    port can send every amp command; SWITCH OFF only with
+    ``allow_power_off`` (default off, since power ON is not reachable
+    over TCP).
     """
     enabled: bool = False
     host: str = "0.0.0.0"
     port: int = 4002           # 4001 is the LP-100A server's
     max_clients: int = 4
+    allow_power_off: bool = False
 
 
 @dataclass
@@ -303,6 +306,8 @@ def _load_tcp(tcp: TcpPassthroughConfig, raw: dict) -> None:
     """Fill ``tcp`` from the ``tcp:`` section. A bad port or max_clients
     keeps the default with a warning rather than stopping the server."""
     tcp.enabled = _as_bool(raw.get("enabled", False), default=False)
+    tcp.allow_power_off = _as_bool(raw.get("allow_power_off", False),
+                                   default=False)
     if raw.get("host") is not None:
         tcp.host = str(raw["host"]).strip()
     for key, lo, hi in (("port", 1, 65535), ("max_clients", 1, 64)):

@@ -20,12 +20,19 @@ Each command packet a client sends is classified and acted on:
     ``SerialHandler.send_command`` (``power_off`` through
     ``PowerController.power_off`` when one is given), the same path a
     WebSocket command takes, so it serialises with the polls and RCU ticks.
+    Two exceptions, each refused with one log line naming the client:
+    SWITCH OFF unless ``allow_power_off`` (off by default: power ON is not
+    reachable over TCP, so a TCP app could not undo it), and OPERATE / TUNE
+    while the tune orchestrator runs a cycle (an app that polls the amp must
+    not fight a sweep).
   * Anything else (bad checksum, CNT other than 1, unknown codes, telnet /
     RFC 2217 negotiation, noise) is dropped; the framer resyncs on the
     next ``55 55 55``.
 
-No authentication: any host that reaches the port can send OPERATE, TUNE
-and SWITCH OFF. Power ON needs the DTR line, which raw TCP does not carry;
+No authentication: any host that reaches the port can send OPERATE and
+TUNE (and SWITCH OFF with ``allow_power_off``). Accepted sockets get TCP
+keepalive, so a peer that vanishes without FIN or RST (a Mac that sleeps, a
+Wi-Fi drop) is noticed and its ``max_clients`` slot freed. Power ON needs the DTR line, which raw TCP does not carry;
 it stays on the WebSocket (``power_on``).
 
 stdlib asyncio only (no tornado, PyYAML or pyserial), so the tests run
@@ -37,6 +44,8 @@ from __future__ import annotations  # PEP 604 annotations on Python 3.9
 
 import asyncio
 import logging
+import socket
+import sys
 from typing import Optional
 
 from spe.protocol import CMD_RCU_OFF, CMD_RCU_ON, CMD_REQUEST, COMMANDS
@@ -54,6 +63,44 @@ _MAX_PENDING = 16 * 1024
 
 # COMMANDS names that share their bytes with a canonical name.
 _ALIASES = frozenset({"gain"})       # = power_level
+
+# Refused from TCP while a tune cycle runs: they would fight the sweep.
+_TUNE_CONFLICTS = frozenset({"oper", "tune"})
+
+# TCP keepalive on accepted sockets: first probe after 60 s idle, then every
+# 10 s; 3 unanswered probes (about 90 s in all) drop a peer that vanished
+# without FIN or RST. A client that only polls gets nothing unprompted, so
+# without this such a peer would hold its slot until a restart.
+_KEEPALIVE_IDLE = 60
+_KEEPALIVE_INTERVAL = 10
+_KEEPALIVE_COUNT = 3
+
+
+def _set_keepalive(sock) -> None:
+    """Turn on TCP keepalive with the timings above where the platform
+    allows them (Linux: TCP_KEEPIDLE; macOS: TCP_KEEPALIVE). Best effort:
+    an option the platform lacks is skipped."""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError as e:
+        logger.debug(f"SO_KEEPALIVE not set: {e}")
+        return
+    idle = getattr(socket, "TCP_KEEPIDLE", None)
+    if idle is None:
+        # macOS names it TCP_KEEPALIVE; Python 3.9 does not export it there.
+        idle = getattr(socket, "TCP_KEEPALIVE",
+                       0x10 if sys.platform == "darwin" else None)
+    for opt, value in ((idle, _KEEPALIVE_IDLE),
+                       (getattr(socket, "TCP_KEEPINTVL", None), _KEEPALIVE_INTERVAL),
+                       (getattr(socket, "TCP_KEEPCNT", None), _KEEPALIVE_COUNT)):
+        if opt is None:
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except OSError as e:
+            logger.debug(f"TCP keepalive option {opt} not set: {e}")
 
 
 def _forward_names() -> dict:
@@ -122,7 +169,8 @@ class TcpPassthroughServer:
 
     ``serial_handler`` needs ``last_csv_frame``, ``amp_alive(threshold)``
     and ``send_command(name)``. Register :meth:`on_rcu_frame` with
-    ``serial_handler.add_rcu_listener``.
+    ``serial_handler.add_rcu_listener``. ``tune_orchestrator``, when given,
+    needs ``is_running``.
     """
 
     def __init__(
@@ -133,6 +181,8 @@ class TcpPassthroughServer:
         max_clients: int = 4,
         amp_alive_threshold: float = 3.0,
         power_controller=None,
+        allow_power_off: bool = False,
+        tune_orchestrator=None,
     ):
         self._handler = serial_handler
         self._host = host
@@ -140,6 +190,8 @@ class TcpPassthroughServer:
         self._max_clients = max(1, int(max_clients))
         self._alive_threshold = amp_alive_threshold
         self._power = power_controller
+        self._allow_power_off = bool(allow_power_off)
+        self._tune = tune_orchestrator
         self._server: Optional[asyncio.AbstractServer] = None
         self._clients: set = set()
         self._background: set = set()    # power_off tasks, kept referenced
@@ -155,7 +207,8 @@ class TcpPassthroughServer:
         logger.info(
             f"Raw TCP pass-through listening on {self._host}:{self.port} "
             f"(max {self._max_clients} clients; answered from the server's "
-            f"own polls, no authentication)"
+            f"own polls, no authentication; power off "
+            f"{'allowed' if self._allow_power_off else 'refused'})"
         )
 
     async def stop(self) -> None:
@@ -228,6 +281,7 @@ class TcpPassthroughServer:
             )
             writer.close()
             return
+        _set_keepalive(writer.get_extra_info("socket"))
         client = _Client(writer, peer, asyncio.current_task())
         self._clients.add(client)
         logger.info(
@@ -291,6 +345,19 @@ class TcpPassthroughServer:
     def _forward(self, client: _Client, name: str) -> None:
         # INFO like the WebSocket's "Command from ...": the journal is how a
         # stray OPERATE or power_off gets traced back to a client.
+        if name == "power_off" and not self._allow_power_off:
+            logger.warning(
+                f"Raw TCP command from {client.peer}: power_off refused "
+                f"(tcp.allow_power_off is off)"
+            )
+            return
+        if (name in _TUNE_CONFLICTS and self._tune is not None
+                and self._tune.is_running):
+            logger.warning(
+                f"Raw TCP command from {client.peer}: {name} refused "
+                f"while a tune cycle is running"
+            )
+            return
         logger.info(f"Raw TCP command from {client.peer}: {name}")
         if name == "power_off" and self._power is not None:
             # As the WebSocket does: PowerController holds the power lock and

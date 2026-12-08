@@ -96,6 +96,14 @@ _WATCHDOG_TICK = 1.0       # seconds between stall checks
 _RECONNECT_DELAY = 3.0     # after a real serial error (unchanged behaviour)
 
 
+def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    """True iff the caller runs on ``loop``'s thread."""
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
+
+
 def _set_hupcl(port, on: bool) -> None:
     """Set or clear termios HUPCL (drop DTR/RTS on last close) on an open port."""
     import termios   # POSIX only; on Windows this raises and the caller copes
@@ -198,6 +206,9 @@ class SerialHandler:
         # (sync to LF: 76 bytes on a 1.5K-FA). The raw-TCP pass-through replays it
         # to its clients' status requests. Exposed via ``last_csv_frame``.
         self._last_csv_raw: bytes | None = None
+        # Silence this long ends an alive period (see _note_amp_frame).
+        self._alive_threshold = float(
+            getattr(polling_config, "amp_alive_threshold", 3.0))
         # Called with each whole RCU frame (header included). Separate from
         # on_rcu_frame, which gets the payload only (the WebSocket contract).
         self._rcu_listeners: list = []
@@ -299,8 +310,10 @@ class SerialHandler:
     def last_csv_frame(self) -> Optional[bytes]:
         """The most recent CSV status frame that parsed cleanly, byte for byte
         as the amp sent it (``AA AA AA 43`` … ``2C 0D 0A``, 76 bytes on a
-        1.5K-FA). ``None`` until the first one. Not cleared when the amp goes quiet: pair it with
-        :meth:`amp_alive` to decide whether it may still be served."""
+        1.5K-FA). ``None`` until the first one, and again once the amp has
+        been silent (no CSV or RCU frame) for ``amp_alive_threshold`` s: a
+        frame from before a power cycle is never served after it. Within an
+        alive period, pair it with :meth:`amp_alive`."""
         return self._last_csv_raw
 
     def add_rcu_listener(self, callback: Callable[[bytes], None]) -> None:
@@ -363,12 +376,20 @@ class SerialHandler:
         self._teardown_port()
 
     def send_command(self, command: str) -> None:
+        """Queue one command for the wire. Safe from any thread: an
+        asyncio.Queue is not thread-safe, so a call from off the loop
+        (``PowerController.power_off`` runs in an executor) is handed to
+        the loop rather than touching the queue directly."""
         cmd_bytes = COMMANDS.get(command)
-        if cmd_bytes:
-            self._command_queue.put_nowait(cmd_bytes)
-            logger.info(f"Queued command: {command}")
-        else:
+        if not cmd_bytes:
             logger.warning(f"Unknown command: {command}")
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed() and not _on_loop(loop):
+            loop.call_soon_threadsafe(self._command_queue.put_nowait, cmd_bytes)
+        else:
+            self._command_queue.put_nowait(cmd_bytes)
+        logger.info(f"Queued command: {command}")
 
     def set_temperature_unit(self, unit: str) -> str:
         """Update the unit stamped onto subsequent state broadcasts.
@@ -877,7 +898,9 @@ class SerialHandler:
                 state.p_out_peak = round(self._pout_peak, 1)
 
                 self._state = state
-                self._last_state_at = time.monotonic()
+                now = time.monotonic()
+                self._note_amp_frame(now)
+                self._last_state_at = now
                 self._last_csv_raw = raw
                 self.on_state_update(state)
         except Exception as e:
@@ -908,10 +931,23 @@ class SerialHandler:
         self._buffer.clear()
         self._emit_rcu_frame(payload)
 
+    def _note_amp_frame(self, now: float) -> None:
+        """Called for every CSV or RCU frame, before its timestamp is set.
+        If the amp had been silent past the alive threshold, this frame
+        starts a new alive period: the cached CSV frame belongs to the old
+        one (possibly before a power cycle, e.g. Oper on the old band), so
+        it is dropped. RCU frames alone make ``amp_alive`` true again, and
+        STANDBY can take seconds to send a fresh CSV frame."""
+        seen = [t for t in (self._last_state_at, self._last_rcu_at) if t != 0.0]
+        if seen and now - max(seen) >= self._alive_threshold:
+            self._last_csv_raw = None
+
     def _emit_rcu_frame(self, payload: bytes) -> None:
         # Stamp liveness unconditionally — even with no RCU consumer
         # subscribed, an arrived frame still proves the amp is alive.
-        self._last_rcu_at = time.monotonic()
+        now = time.monotonic()
+        self._note_amp_frame(now)
+        self._last_rcu_at = now
         # Track the TUNE LED state directly from the RCU LCD frame —
         # byte 4 bit 6 (mask 0x40). CLEAR = LED on (amp is in TUNE
         # mode, covers both "waiting for carrier" and "ATU sweeping").

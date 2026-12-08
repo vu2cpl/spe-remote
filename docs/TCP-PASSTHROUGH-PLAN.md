@@ -14,7 +14,7 @@ The TCP client never reaches the wire. Each packet it sends is classified, and t
 
 | Client sends | Server does |
 |---|---|
-| `55 55 55 01 90 90` (REQUEST) | **Answer from cache:** write the last clean CSV frame **verbatim** (all 75 bytes, `AA AA AA 43` … `0D 0A`) if the amp is alive. Otherwise stay **silent**. Never forwarded. |
+| `55 55 55 01 90 90` (REQUEST) | **Answer from cache:** write the last clean CSV frame **verbatim** (all 76 bytes on a live 1.5K-FA, `AA AA AA 43` … checksum `2C 0D 0A`) if the amp is alive. Otherwise stay **silent**. Never forwarded. |
 | `55 55 55 01 80 80` / `… 81 81` (RCU_ON / RCU_OFF) | Set / clear this client's RCU subscription. Never forwarded: the server's 0.5 s RCU ticker owns RCU. |
 | Any other packet whose 6 bytes equal a value in `protocol.COMMANDS` | **Forward intent:** `serial_handler.send_command(<name>)`, the same queue WebSocket commands use. |
 | Anything else (bad checksum, CNT ≠ 1, unknown code, telnet IAC bytes, noise) | Dropped; the framer resyncs on the next `55 55 55`. |
@@ -95,7 +95,7 @@ Only on a Pi you are cleared to restart, with the amp in STANDBY or off and nobo
 
 ```sh
 printf '\x55\x55\x55\x01\x90\x90' | nc -w 1 <pi> 4002 | xxd
-# expect 75 bytes: aaaa aa43 … 0d0a
+# expect 76 bytes: aaaa aa43 … 2c0d 0a
 ```
 
 **Done when:** a frame comes back byte-exact, the web dashboard still updates, the journal shows the TCP client connect and disconnect with no serial warnings, and the amp's state is unchanged.
@@ -107,6 +107,8 @@ Open the PR from `fork/feat/raw-tcp-passthrough` to `vu2cpl/spe-remote` `main`. 
 **Done when:** the PR is open with the step-5 test output and the step-6 capture in its description, and the decisions below are answered or listed in it as open.
 
 ## Decisions for Manoj
+
+Answered in the review of vu2cpl/spe-remote#7 (2026-12-07): (1) `tcp.allow_power_off`, default off, other commands at WebSocket parity; (2) later; (3) refuse OPERATE / TUNE from TCP while a tune runs; (4) 4002 is fine. The README section "Raw TCP Pass-through" describes what was built and supersedes this brief where they differ.
 
 Put these in the PR rather than guessing:
 
@@ -122,7 +124,7 @@ Put these in the PR rather than guessing:
 The code is the source of truth: `spe/protocol.py` (command packets, `COMMANDS`) and the `SerialHandler` docstring plus `_consume_csv_frame` / `_consume_rcu_frame` (response framing). In brief:
 
 - **Command:** `55 55 55 CNT DATA CHK`. Every command here has CNT 1 and CHK = DATA.
-- **CSV status:** `AA AA AA 43` + 67 data bytes + 2 checksum bytes + `0D 0A` = 75 bytes. Sent only in reply to REQUEST.
+- **CSV status:** `AA AA AA 43` + 67 data bytes + 2 checksum bytes + `, CR LF` (`2C 0D 0A`) = 76 bytes on a live 1.5K-FA (a frame ending in plain `CR LF`, 75 bytes, is also taken). Sent only in reply to REQUEST.
 - **RCU LCD frame:** `AA AA AA 6A` + a variable payload, ending at the next sync or after a quiet period. Sent while RCU is on.
 
 ### The LP-100A implementation to mirror

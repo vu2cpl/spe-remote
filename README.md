@@ -177,6 +177,7 @@ tcp:
   host: "0.0.0.0"         # listen address; 127.0.0.1 or one LAN address to narrow it
   port: 4002              # the LP-100A server uses 4001
   max_clients: 4          # connections over this are closed at once
+  allow_power_off: false  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)
 
 logging:
   level: INFO
@@ -380,7 +381,7 @@ No client byte ever reaches the amp. spe-remote reads each command packet a clie
 |---|---|
 | `55 55 55 01 90 90` (REQUEST status) | **Answers from cache**: sends the last CSV status frame the amp sent in reply to spe-remote's own polls, verbatim (`AA AA AA 43` … checksum `2C 0D 0A`, 76 bytes from a 1.5K-FA). While the amp is not replying it sends **nothing**, as an amp that is off would. Never forwarded. |
 | `55 55 55 01 80 80` / `55 55 55 01 81 81` (RCU on / off) | Starts / stops sending this client the RCU LCD frames (`AA AA AA 6A` + payload, verbatim) that spe-remote already pulls from the amp every 0.5 s. Never forwarded. |
-| Any other command packet the amp knows (`protocol.COMMANDS`: OPERATE, TUNE, BAND ±, ANT, INPUT, POWER, L/C ±, DISPLAY, SET, arrows, backlight, SWITCH OFF …) | **Forwarded**: queued with `send_command`, the same path a WebSocket command takes, so it can't collide with the polls on the wire. SWITCH OFF goes through the same power controller as the WebSocket's `power_off`. Logged at INFO as `Raw TCP command from <ip:port>: <name>`. |
+| Any other command packet the amp knows (`protocol.COMMANDS`: OPERATE, TUNE, BAND ±, ANT, INPUT, POWER, L/C ±, DISPLAY, SET, arrows, backlight, SWITCH OFF …) | **Forwarded**: queued with `send_command`, the same path a WebSocket command takes, so it can't collide with the polls on the wire. SWITCH OFF is **refused** unless `tcp.allow_power_off: true`, and then goes through the same power controller as the WebSocket's `power_off`. OPERATE and TUNE are **refused** while an orchestrated tune or sweep is running. Logged at INFO as `Raw TCP command from <ip:port>: <name>`; each refusal is one WARNING line naming the client. |
 | Anything else (bad checksum, CNT other than 1, unknown codes, telnet / RFC 2217 negotiation, noise) | Dropped. The next `55 55 55` starts a fresh packet. |
 
 What a client sees:
@@ -388,6 +389,9 @@ What a client sees:
 - **Fresh data at spe-remote's cadence.** The amp is polled once a second in RX / STANDBY and five times a second in TX (`polling.idle_interval` / `tx_interval`). A client that polls faster gets the same frame repeated until the next one comes in; its polls add nothing on the wire. Several requests that arrive together (after a network hiccup) get one reply.
 - **Silence when the amp is off.** "Replying" means a CSV or RCU frame within `polling.amp_alive_threshold`, the same rule as the WebSocket's `serial: "up"`. The last frame is still served in STANDBY, where the amp slows its CSV replies but RCU frames keep proving it is on.
 - **No Power ON.** Power ON needs the DTR line, which a TCP connection doesn't carry. Use the dashboard or any WebSocket client (`power_on`). An app's own DTR power-on does nothing here.
+- **No Power OFF by default.** Because a TCP app can't switch the amp back on, its SWITCH OFF is refused unless `tcp.allow_power_off: true`.
+- **No fighting a sweep.** While the dashboard runs a tune or band sweep, OPERATE and TUNE from TCP are refused. Status requests are still answered.
+- **Vanished clients are dropped.** Accepted connections use TCP keepalive (first probe after 60 s idle, then every 10 s, 3 tries), so a peer that sleeps or drops off Wi-Fi without closing frees its `max_clients` slot after about 90 s.
 
 Turn it on with a `tcp:` section in `config.yaml` (absent means off), then `sudo systemctl restart spe-remote`:
 
@@ -397,6 +401,7 @@ Turn it on with a `tcp:` section in `config.yaml` (absent means off), then `sudo
 | `tcp.host` | `0.0.0.0` | Listen address: all interfaces, or `127.0.0.1` / one LAN address |
 | `tcp.port` | `4002` | TCP port (the LP-100A server uses 4001) |
 | `tcp.max_clients` | `4` | Connections over this are closed straight away and logged as `Raw TCP: refusing …` |
+| `tcp.allow_power_off` | `false` | Forward a client's SWITCH OFF (`0x0A`). Off: it is refused and logged |
 
 The log shows `Raw TCP pass-through listening on …` at start and one line per client connect / disconnect. To check it from another machine, ask for one status frame. REQUEST is the only safe probe: every other code acts on the amp (`0x0D` toggles OPERATE, `0x09` starts the ATU, `0x0A` switches it off).
 
@@ -411,7 +416,9 @@ printf '\x55\x55\x55\x01\x90\x90' | nc -w 1 <pi> 4002 | xxd
 - **Windows apps:** a virtual COM port driver that maps a COM port to a TCP client (for example com0com + hub4com, or HW Virtual Serial Port), in raw mode.
 - **macOS apps:** a Virtual Serial Port Controller pair bridged by SDC COM-Spider in **TCP-C** mode. The setup is described, and was tested end to end with the LP-100A, in the [LP-100A-Server README](https://github.com/VU3ESV/LP-100A-Server/blob/feat/raw-tcp-emulation/README.md#macos-virtual-port-pair--sdc-com-spider). Three gotchas carry over. Port B's type is chosen in the port list (TCP-C; *N/A* leaves it unconnected). «as Server» routes replies; it does not make a TCP server. Leave *Send DTR/RTS to* unticked, and power the amp on from the dashboard. Tested end to end with SDR Workbench 1.3.5 and its built-in SPE Expert support on a 1.5K-FA: status, the LCD screen and OPERATE all work. COM-Spider does not reconnect after spe-remote restarts, so reconnect it by hand.
 
-**Security.** There is no authentication. Anyone who can reach the port can send every amp command, OPERATE, TUNE and SWITCH OFF included. That is the same reach as the WebSocket, but it is **not** behind the Caddy login from [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md). Leave it off unless you need it, and keep it to a trusted LAN (bind `tcp.host` to one interface, or firewall the port).
+**Security.** There is no authentication. Anyone who can reach the port can send every amp command, OPERATE and TUNE included, and SWITCH OFF too with `tcp.allow_power_off: true`. Otherwise that is the same reach as the WebSocket, but it is **not** behind the Caddy login from [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md). Leave it off unless you need it, and keep it to a trusted LAN (bind `tcp.host` to one interface, or firewall the port).
+
+The design follows VU3ESV's raw-TCP emulation for the LP-100A wattmeter server ([VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)): answer from cache, forward intent, never bytes.
 
 ## SPE Serial Protocol
 
@@ -834,6 +841,7 @@ The dashboard's new-release banner reads the server's cached release check from 
 - **Original script**: [OH2GEK](https://github.com/oh2gek/SPE-1.3-2K-FA-Remote-server) — Python 2 server with WebSocket interface for SPE amplifiers
 - **Modernized version**: VU2CPL — Python 3 port with async I/O, multi-client support, power on/off, full SPE protocol, RCU LCD mirror, threaded serial reader, built-in web client, and responsive UI
 - **Native macOS companion app**: MacExpert — Swift client that decodes RCU binary frames to render a pixel-accurate LCD mirror, shares the WebSocket command contract with the bundled web client
+- **Raw-TCP pass-through**: VU3ESV — the design follows VU3ESV's raw-TCP emulation in [VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)
 - **Protocol reference**: SPE Application Programmer's Guide Rev 1.1 for Expert 1.3K-FA / 2K-FA (RCU commands reverse-engineered from KTerm)
 
 ## License

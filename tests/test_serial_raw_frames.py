@@ -190,6 +190,64 @@ check("7 76-byte frames around an RCU frame: all exact",
       len(states) == 2 and got == [r4] and h.last_csv_frame == LIVE,
       f"{len(states)} states, rcu {got!r}")
 
+# 8. A power cycle never serves the frame from before it -------------------
+# The amp goes silent past amp_alive_threshold (default 3 s), then comes back
+# with RCU frames first, as STANDBY does: the old CSV frame must be gone.
+h, states, _ = make()
+h._ingest_chunk(LIVE)
+check("8 frame cached while alive", h.last_csv_frame == LIVE)
+h._last_state_at -= 10.0             # 10 s of silence: the amp was off
+h._last_rcu_at = 0.0
+h._ingest_chunk(rcu_frame(5))
+h._flush_open_rcu_frame()            # as the quiet-period path does
+check("8 first RCU frame after the silence drops the old CSV frame",
+      h.last_csv_frame is None, repr(h.last_csv_frame))
+fresh = csv_frame()
+h._buffer.clear()
+h._ingest_chunk(fresh)
+check("8 the next CSV frame is cached again", h.last_csv_frame == fresh)
+
+h, _, _ = make()
+h._ingest_chunk(LIVE)
+h._last_state_at -= 1.0              # 1 s gap: still the same alive period
+h._ingest_chunk(rcu_frame(6))
+h._flush_open_rcu_frame()
+check("8 a gap under the threshold keeps the frame", h.last_csv_frame == LIVE)
+
+h, _, _ = make()
+h._ingest_chunk(LIVE)
+h._last_state_at -= 10.0
+h._last_rcu_at = 0.0
+h._buffer.clear()
+second = csv_frame(op="O")
+h._ingest_chunk(second)
+check("8 a CSV frame after the silence replaces it directly",
+      h.last_csv_frame == second)
+
+# 9. send_command is safe from an executor thread --------------------------
+import asyncio      # noqa: E402
+import threading    # noqa: E402
+
+
+async def _send_from_thread():
+    h, _, _ = make()
+    h._loop = asyncio.get_running_loop()
+    got = asyncio.ensure_future(h._command_queue.get())
+    t = threading.Thread(target=h.send_command, args=("power_off",))
+    t.start()
+    t.join()
+    try:
+        cmd = await asyncio.wait_for(got, 1.0)
+    except asyncio.TimeoutError:
+        cmd = None
+    check("9 off-loop send_command wakes the waiting command loop",
+          cmd is not None and cmd[-2:] == b"\x0A\x0A", repr(cmd))
+    h.send_command("oper")           # on the loop: queued directly
+    check("9 on-loop send_command queues at once", h._command_queue.qsize() == 1)
+
+
+asyncio.run(_send_from_thread())
+
 if FAILURES:
     print(f"\n{len(FAILURES)} FAILED: {FAILURES}")
     sys.exit(1)

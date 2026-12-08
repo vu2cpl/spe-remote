@@ -112,23 +112,6 @@ def main() -> None:
         serial_handler=serial_handler,
     )
 
-    # Optional raw-TCP pass-through of the amp's own protocol (tcp: section,
-    # off by default) for apps written for a directly attached amp. Answers
-    # status requests from the handler's cache and forwards commands through
-    # send_command, so the serial port keeps a single owner.
-    tcp_passthrough = None
-    if config.tcp.enabled:
-        from spe.tcp_passthrough import TcpPassthroughServer
-        tcp_passthrough = TcpPassthroughServer(
-            serial_handler,
-            host=config.tcp.host,
-            port=config.tcp.port,
-            max_clients=config.tcp.max_clients,
-            amp_alive_threshold=config.polling.amp_alive_threshold,
-            power_controller=power_controller,
-        )
-        serial_handler.add_rcu_listener(tcp_passthrough.on_rcu_frame)
-
     # Optional radio control for orchestrated TUNE + band sweep. The
     # RadioController drives the rig chosen by radio.kind — a FlexRadio
     # 6000 over SmartSDR ("flex") or an ExpertSDR3/SunSDR over TCI
@@ -154,6 +137,25 @@ def main() -> None:
         "Radio control: kind=%s — connects on Sweep-menu open / tune start",
         config.radio.kind,
     )
+
+    # Optional raw-TCP pass-through of the amp's own protocol (tcp: section,
+    # off by default) for apps written for a directly attached amp. Answers
+    # status requests from the handler's cache and forwards commands through
+    # send_command, so the serial port keeps a single owner.
+    tcp_passthrough = None
+    if config.tcp.enabled:
+        from spe.tcp_passthrough import TcpPassthroughServer
+        tcp_passthrough = TcpPassthroughServer(
+            serial_handler,
+            host=config.tcp.host,
+            port=config.tcp.port,
+            max_clients=config.tcp.max_clients,
+            amp_alive_threshold=config.polling.amp_alive_threshold,
+            power_controller=power_controller,
+            allow_power_off=config.tcp.allow_power_off,
+            tune_orchestrator=tune_orchestrator,
+        )
+        serial_handler.add_rcu_listener(tcp_passthrough.on_rcu_frame)
 
     AmplifierWebSocket.configure(
         serial_handler=serial_handler,
