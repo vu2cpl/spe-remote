@@ -49,6 +49,8 @@ class FakeAmp:
         self.tx_stuck = False      # write side stopped: bytes never leave
         self.rx_stuck = False      # read side stopped: reads come back empty
         self.chatter = True        # the amp sends bytes without being asked
+        self.quiet_when_tx_stuck = False   # a real SPE only answers polls
+        self.read_error = None     # an exception the next read raises, once
         self.ports = []
         self.sent = bytearray()    # bytes that actually left, in order
         self.flush_calls = 0
@@ -111,8 +113,13 @@ class FakePort:
         if not self.is_open:
             raise TypeError("'NoneType' object cannot be interpreted as an integer")
         amp = FakePort.amp
+        if amp.read_error is not None:
+            err, amp.read_error = amp.read_error, None
+            raise err
         if amp.rx_stuck or not amp.chatter:
             return b""
+        if amp.tx_stuck and amp.quiet_when_tx_stuck:
+            return b""                # no poll reached it, so no reply
         return b"\x55"
 
     def cancel_read(self):
@@ -255,10 +262,13 @@ async def scenario_write_and_read_stall_recovers():
 
 
 async def scenario_stuck_output_backs_off():
-    """Writes that stay stuck do not reopen every 0.3 s for ever, although
-    the amp keeps talking (which resets the silence backoff)."""
+    """Writes that stay stuck do not reopen every 0.3 s for ever. The amp is
+    silent meanwhile, as a real SPE is when no poll reaches it, and with
+    stall_reopen shorter than the doubled stuck wait: every reopen must
+    still be the stuck-output one, never logged as a read stall."""
     amp, log = setup()
-    h = make_handler(stall_reopen=30)
+    amp.quiet_when_tx_stuck = True
+    h = make_handler(stall_reopen=0.2)
     task = asyncio.ensure_future(h.start())
     assert await wait_for(lambda: len(amp.sent) >= 12, 2)
     amp.tx_stuck = True
@@ -266,8 +276,108 @@ async def scenario_stuck_output_backs_off():
     # Each cycle also waits CLOSE_WAIT for the slow close. Without backoff:
     # reopens at ~0.3, 1.45, 2.6, 3.75, 4.9 s (5); with 0.3, 0.6, 1.2: 3.
     assert 1 <= h.stall_reopens <= 3, h.stall_reopens
+    stuck = [m for m in log.lines if "Serial output stuck" in m]
+    silent = [m for m in log.lines
+              if "No bytes from the amp" in m or "Amp still silent" in m]
+    assert len(stuck) == h.stall_reopens and not silent, log.lines
     amp.tx_stuck = False
     await finish(h, task)
+    teardown(log)
+
+
+async def scenario_reader_error_while_stuck_clears_port():
+    """A read error while output is stuck: the port goes to the background
+    close, and self._port must not keep pointing at the closing handle."""
+    amp, log = setup()
+    h = make_handler(stall_reopen=30)
+    task = asyncio.ensure_future(h.start())
+    assert await wait_for(lambda: len(amp.sent) >= 12, 2)
+    old = amp.ports[0]
+    amp.tx_stuck = True
+    await asyncio.sleep(0.05)                     # bytes pile up
+    amp.read_error = serial.SerialException("device disconnected")
+    # Well inside _OUT_STUCK_AFTER (0.3 s), so the stuck-output reopen,
+    # which clears self._port by its own route, can't be what passes this.
+    assert await wait_for(lambda: h._port is not old, 0.15), \
+        "self._port still points at the closing handle"
+    assert old.is_open, "fixture: the close should still be waiting"
+    assert not h.connected
+    amp.tx_stuck = False
+    # Reconnects (after _RECONNECT_DELAY) onto a fresh handle, recovery on.
+    assert await wait_for(lambda: h._port is not None and h._port is not old
+                          and h._port.is_open, 5), EVENTS
+    assert h._stall_after == 30, "stall recovery was switched off"
+    await finish(h, task)
+    teardown(log)
+
+
+async def scenario_commands_during_reopen_dropped():
+    """Clicks made while a stall reopen waits for the slow close must not
+    all go out back to back when the port returns."""
+    amp, log = setup()
+    h = make_handler(stall_reopen=30)
+    task = asyncio.ensure_future(h.start())
+    assert await wait_for(lambda: len(amp.sent) >= 12, 2)
+    amp.tx_stuck = True
+    assert await wait_for(lambda: h._port is None, 3), "no reopen started"
+    amp.tx_stuck = False                          # the close still waits
+    for name in ("oper", "oper", "power_off"):
+        h.send_command(name)
+    assert await wait_for(lambda: len(amp.ports) == 2 and amp.ports[1].is_open
+                          and h._port is amp.ports[1], 4), EVENTS
+    await asyncio.sleep(0.3)
+    on_new = b"".join(b for _, b in amp.ports[1]._queue) + bytes(amp.sent)
+    for name in ("oper", "power_off"):
+        assert sh_mod.COMMANDS[name] not in on_new, f"{name} went out late"
+    assert sum("Command dropped, serial port is down" in m
+               for m in log.lines) == 3, log.lines
+    await finish(h, task)
+    teardown(log)
+
+
+async def scenario_power_hold_survives_a_byte():
+    """A glitch byte during the power hold-off must not cancel it."""
+    amp, log = setup()
+    amp.chatter = False                           # the amp is booting: silent
+    saved = sh_mod._POWER_HOLD
+    sh_mod._POWER_HOLD = 1.2
+    try:
+        h = make_handler(stall_reopen=0.3)
+        task = asyncio.ensure_future(h.start())
+        assert await wait_for(lambda: h._port is not None, 2)
+        h.note_power_action()
+        await asyncio.sleep(0.1)
+        h._ingest_chunk(b"\x00")                 # one glitch byte while DTR moves
+        await asyncio.sleep(0.8)                  # silence > stall_reopen, < hold
+        assert h.stall_reopens == 0, "reopened inside the power hold-off"
+        assert await wait_for(lambda: h.stall_reopens >= 1, 2), \
+            "no reopen after the hold-off ended"
+        await finish(h, task)
+    finally:
+        sh_mod._POWER_HOLD = saved
+    teardown(log)
+
+
+async def scenario_stop_during_open():
+    """stop() while the open waits on the old handle's close: the new port
+    is closed, and nothing (no REQUEST, no RCU_ON) is written to it."""
+    amp, log = setup()
+    h = make_handler(stall_reopen=30)
+    task = asyncio.ensure_future(h.start())
+    assert await wait_for(lambda: len(amp.sent) >= 12, 2)
+    amp.tx_stuck = True
+    assert await wait_for(lambda: len(amp.ports) == 2, 3), "no reopen started"
+    await h.stop()                                # the open is still waiting
+    amp.tx_stuck = False
+    try:
+        await asyncio.wait_for(task, 3)
+    except BaseException:
+        pass
+    assert task.done(), "start() did not return after stop()"
+    new = amp.ports[1]
+    assert await wait_for(lambda: not new.is_open, 2), "new port left open"
+    assert not new._queue, f"written after stop(): {new._queue}"
+    assert h._port is None
     teardown(log)
 
 
@@ -310,6 +420,10 @@ def main():
         for sc in (scenario_stuck_output_reopens_and_loop_runs,
                    scenario_write_and_read_stall_recovers,
                    scenario_stuck_output_backs_off,
+                   scenario_reader_error_while_stuck_clears_port,
+                   scenario_commands_during_reopen_dropped,
+                   scenario_power_hold_survives_a_byte,
+                   scenario_stop_during_open,
                    scenario_healthy_busy_port_never_trips,
                    scenario_stop_lets_rcu_off_leave):
             asyncio.run(sc())

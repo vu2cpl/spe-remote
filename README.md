@@ -484,7 +484,7 @@ The serial handler parses both inline, dispatching CSV frames to `on_state_updat
 
 > **Note:** When DTR is held high, it takes power mastering control — the amplifier shows "POWER SWITCH HELD BY REMOTE" warning and the front-panel power switch is overridden. Startup takes 3–4.5 seconds.
 
-> **Stall reopens keep the lines where they are.** When the serial watchdog reopens a silent port, or one whose output is stuck (see Troubleshooting), it clears termios `HUPCL` before closing, so DTR does not drop, and opens the new handle with the same DTR/RTS levels. An amp held on by DTR stays on. If `HUPCL` can't be cleared, the reopen is skipped and the watchdog turns itself off for that run. The watchdog also holds off for `stall_reopen` seconds, and at least 6 s, after a power ON/OFF click, so it never cuts into the DTR sequence or the amp's boot.
+> **Stall reopens keep the lines where they are.** When the serial watchdog reopens a silent port, or one whose output is stuck (see Troubleshooting), it clears termios `HUPCL` before closing, so DTR does not drop, and opens the new handle with the same DTR/RTS levels. An amp held on by DTR stays on. If `HUPCL` can't be cleared, the reopen is skipped and the watchdog turns itself off for that run. The watchdog also holds off for `stall_reopen` seconds, and at least 6 s, after a power ON/OFF click, so it never cuts into the DTR sequence or the amp's boot; bytes arriving meanwhile do not shorten that hold. Commands sent while the port is being reopened are dropped and logged (`Command dropped, serial port is down`), not saved up and sent in a burst when it returns.
 
 ### Status String
 
