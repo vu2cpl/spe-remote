@@ -23,7 +23,7 @@ A modern Python 3 remote control server for **SPE Expert** HF amplifiers (1.3K-F
 - **Threaded reader + async writer** — blocking reads survive USB-serial poll glitches that crash `serial_asyncio`
 - **Graceful shutdown** — SIGINT/SIGTERM handler cancels tasks and closes the port cleanly
 - **Configurable** — YAML config file for serial port, baud rate, polling intervals
-- **Guided setup** — `./configure.sh` lists the Pi's `/dev/serial/by-id/` ports to pick from, walks you through the optional Flex radio, and keeps your saved settings on re-run; `sudo ./install-service.sh --update` re-configures and restarts the live service with a diff preview
+- **Guided setup** — `./configure.sh` lists the Pi's `/dev/serial/by-id/` ports to pick from, asks which radio drives the tune (FlexRadio, SunSDR / TCI or none) and whether to open the raw-TCP port, checks what you type, and keeps your saved settings on re-run; `sudo ./install-service.sh --update` re-configures and restarts the live service with a diff preview
 - **New-release notice** — shortly after start and then once a day (an hour later if GitHub couldn't be reached) the server asks GitHub whether a newer spe-remote release is out; if so, the dashboard shows a small banner with the release-notes link and the update command, and the log gets one line. One anonymous request, on its own thread, never on the amp control path, and it never updates anything itself (`updates.check: false` turns it off) — see [Updating](#7-updating)
 
 ## How It Works — One Server, Many Clients
@@ -122,16 +122,29 @@ for you automatically the first time. You can also run it any time:
 ```
 
 On a Raspberry Pi it **lists the serial-port aliases under `/dev/serial/by-id/`
-and lets you pick the right one** — no need to hunt for the path by hand. It
-then offers to set up the **optional Flex radio** (orchestrated TUNE + band
-sweep); just answer **no** to skip it if you don't have a Flex. Anything you've
-already configured is offered as the default, so **re-running never loses your
-serial port or Flex IP** — press Enter to keep them. Nothing is written until
-you've reviewed a diff and confirmed.
+and lets you pick the right one** — no need to hunt for the path by hand. Then
+it asks two optional questions:
 
-> The configurator only edits the host-specific keys (serial port and the
-> `flex:` block) using comment-preserving in-place substitutions, so the rest
-> of `config.yaml` — including all the explanatory comments — is left intact.
+1. **Which radio drives the orchestrated TUNE + band sweep:** a FlexRadio
+   (SmartSDR: IP or auto-discovery, port, slice, tune power), a SunSDR /
+   ExpertSDR3 (TCI: host, port, TRX, mode, tune drive), or **none**. It sets
+   `radio.kind`, the key the server goes by, and keeps `flex.enabled` in step.
+2. **Whether to open the [raw-TCP pass-through](#raw-tcp-pass-through) port**
+   for apps such as AetherSDR (port, listen address, and whether a TCP client
+   may switch the amp off). Answer **no** to leave it off.
+
+Anything you've already configured is offered as the default, so **re-running
+never loses your serial port, radio settings or TCP port** — press Enter to
+keep them. Numbers are checked as you type (a port must be 1–65535, a slice
+0–7, and so on), and you're asked again rather than ending up with a broken
+file. Nothing is written until you've reviewed a diff and confirmed.
+
+> The configurator only edits the host-specific keys (`serial.port` and the
+> `radio:`, `flex:`, `tci:` and `tcp:` blocks) using comment-preserving in-place
+> substitutions, so the rest of `config.yaml` — including all the explanatory
+> comments — is left intact. A block an older `config.yaml` lacks is added,
+> with its comments. `tcp.max_clients` is not asked; it stays at 4 unless you
+> edit it by hand.
 
 Prefer to edit by hand? `config.yaml` is plain YAML — here's the full shape:
 
@@ -209,9 +222,9 @@ sudo ./install-service.sh
 That's it. The installer auto-detects your user and the install path, adds you to the `dialout` group if needed, and registers `spe-remote` with systemd so it starts on boot and restarts on failure.
 
 Re-installing is safe: **`install-service.sh` never touches `config.yaml`**, so
-your saved serial port and Flex IP are preserved across upgrades.
+your saved serial port, radio and raw-TCP settings are preserved across upgrades.
 
-**Changing the serial port or Flex radio later** — use the `--update` flag. It
+**Changing the serial port, the tune radio or the raw-TCP port later** — use the `--update` flag. It
 re-runs the interactive configurator (which keeps your current values unless you
 change them), **shows a diff of what will change**, and then restarts the running
 service so the new config takes effect:
@@ -224,7 +237,7 @@ Useful commands afterwards:
 
 ```bash
 sudo systemctl status spe-remote      # is it running?
-sudo ./install-service.sh --update    # change serial port / Flex IP, then restart
+sudo ./install-service.sh --update    # change serial port / radio / TCP port, then restart
 sudo systemctl restart spe-remote     # restart after a hand-edit of config.yaml
 sudo journalctl -u spe-remote -f      # tail logs live
 sudo ./uninstall-service.sh           # remove the service later
@@ -286,7 +299,7 @@ it to a trusted network or firewall it.
 
 ## Orchestrated TUNE and Band Sweep
 
-spe-remote can drive a transmit rig to key a clean carrier while the SPE's ATU sweeps. Set `radio.kind` in `config.yaml` to pick the backend — `flex` (FlexRadio over SmartSDR), `tci` (Expert Electronics SunSDR / ExpertSDR3 over TCI), or `none` — and it exposes these additional WebSocket commands that any client (MacExpert, browser dashboard, Node-RED) can call:
+spe-remote can drive a transmit rig to key a clean carrier while the SPE's ATU sweeps. Set `radio.kind` in `config.yaml` to pick the backend (`./configure.sh` asks for it) — `flex` (FlexRadio over SmartSDR), `tci` (Expert Electronics SunSDR / ExpertSDR3 over TCI), or `none` — and it exposes these additional WebSocket commands that any client (MacExpert, browser dashboard, Node-RED) can call:
 
 | WS command | What it does |
 |---|---|
@@ -394,7 +407,7 @@ What a client sees:
 - **No fighting a sweep.** While the dashboard runs a tune or band sweep, OPERATE and TUNE from TCP are refused. Status requests are still answered.
 - **Vanished clients are dropped.** Accepted connections use TCP keepalive (first probe after 60 s idle, then every 10 s, 3 tries), so a peer that sleeps or drops off Wi-Fi without closing frees its `max_clients` slot after about 90 s.
 
-Turn it on with a `tcp:` section in `config.yaml` (absent means off), then `sudo systemctl restart spe-remote`:
+Turn it on with `sudo ./install-service.sh --update` (or `./configure.sh`, then `sudo systemctl restart spe-remote`): answer **yes** to the raw-TCP question. Or add a `tcp:` section to `config.yaml` by hand (absent means off) and restart:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -617,6 +630,8 @@ spe-remote/
 ├── config.yaml                    # Configuration file
 ├── requirements.txt               # Python dependencies
 ├── setup.sh                       # One-time setup (creates venv, installs deps)
+├── configure.sh                   # Interactive config: serial port, tune radio, raw-TCP port
+├── configtool.py                  # Comment-preserving config.yaml editor used by configure.sh
 ├── run.sh                         # Foreground start
 ├── install-service.sh             # systemd installer (auto-detects user/path)
 ├── uninstall-service.sh           # systemd uninstaller
@@ -632,6 +647,7 @@ spe-remote/
 │   ├── websocket_handler.py       # Multi-client text+binary broadcast + keepalive
 │   ├── tcp_passthrough.py         # Optional raw-TCP port speaking the amp's own protocol
 │   └── app.py                     # Tornado app, no-cache static handler, /api/update
+├── tests/                         # No-hardware tests: python3 tests/<file>.py
 ├── web/                           # Bundled browser dashboard (text JSON only)
 │   ├── index.html
 │   ├── style.css

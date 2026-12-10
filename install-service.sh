@@ -3,11 +3,13 @@
 #
 #   sudo ./install-service.sh             install (or re-install) the service.
 #                                         Existing config.yaml is left untouched,
-#                                         so the serial port and Flex IP are kept.
+#                                         so the serial port, radio and TCP
+#                                         port are kept.
 #   sudo ./install-service.sh --update    re-run the interactive configurator
 #                                         (shows a diff, lets you keep the saved
-#                                         port + Flex IP), then restart the
-#                                         running service with the new config.
+#                                         port, radio and TCP settings), then
+#                                         restart the running service with the
+#                                         new config.
 #   sudo ./install-service.sh --help      show this help.
 set -e
 
@@ -135,7 +137,7 @@ Useful commands:
   sudo journalctl -u $SERVICE_NAME -f       # live logs
   sudo journalctl -u $SERVICE_NAME -n 100   # last 100 lines
 
-Change the serial port or Flex radio later (shows a diff, keeps your
+Change the serial port, tune radio or raw-TCP port later (shows a diff, keeps your
 saved settings unless you change them, then restarts the service):
   sudo ./install-service.sh --update
 

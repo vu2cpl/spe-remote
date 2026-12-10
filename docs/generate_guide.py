@@ -128,7 +128,7 @@ def build_pdf(output_path):
     story.append(Spacer(1, 40))
 
     info_data = [
-        ["Version", "3.1.0 (raw-TCP pass-through; survives a stalled USB write)"],
+        ["Version", "3.1.1 (configure.sh sets the tune radio and the raw-TCP port)"],
         ["Platform", "Raspberry Pi / Linux / macOS"],
         ["Interface", "Web browser + MacExpert native"],
         ["Connection", "USB / RS-232 Serial"],
@@ -263,6 +263,16 @@ def build_pdf(output_path):
     story.append(hr())
     story.append(Paragraph(
         "All settings are in <b>config.yaml</b> in the project root.",
+        style_body,
+    ))
+    story.append(Paragraph(
+        "The easiest way to set the per-station values is <b>./configure.sh</b>. "
+        "setup.sh runs it on the first install, and <b>sudo ./install-service.sh --update</b> "
+        "runs it again and restarts the service. It asks for the amplifier's serial port "
+        "(listing /dev/serial/by-id/ on a Pi), the radio that drives the orchestrated TUNE "
+        "(FlexRadio, SunSDR / TCI or none), and whether to open the raw-TCP pass-through port. "
+        "Press Enter to keep a saved value. It checks numbers as you type, shows a diff, "
+        "and writes only after you confirm, keeping the file's comments.",
         style_body,
     ))
     story.append(code(

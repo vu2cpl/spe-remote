@@ -2,7 +2,7 @@
 """Comment-preserving editor for spe-remote's ``config.yaml``.
 
 The install/update scripts use this to set the handful of host-specific
-keys — the serial port and the optional Flex radio block — without
+keys (the serial port, the tune radio and the raw-TCP port) without
 disturbing the surrounding comments. A naive PyYAML round-trip would
 drop every comment in the file, so writes are done with targeted,
 section-aware line substitutions (the same approach as
@@ -19,10 +19,12 @@ Supported keys:
   radio.kind                                      # flex | tci | none
   flex.enabled, flex.host, flex.port, flex.slice_rx, flex.tune_power_watts
   tci.host, tci.port, tci.trx, tci.mode, tci.tune_drive
+  tcp.enabled, tcp.host, tcp.port, tcp.max_clients, tcp.allow_power_off
 
 A key whose section (or whose section's key) is missing from an older
 config.yaml is added rather than dropped — that's the Pi upgrade path,
-where a pre-radio config has no radio:/tci: block at all.
+where a pre-radio config has no radio:/tci: block at all, and where no
+committed config.yaml has a tcp: block.
 """
 import sys
 import re
@@ -70,6 +72,11 @@ SUPPORTED = {
     ("tci", "trx"): _fmt_int,
     ("tci", "mode"): _fmt_plain,
     ("tci", "tune_drive"): _fmt_int,
+    ("tcp", "enabled"): _fmt_bool,
+    ("tcp", "host"): _fmt_qstr,
+    ("tcp", "port"): _fmt_int,
+    ("tcp", "max_clients"): _fmt_int,
+    ("tcp", "allow_power_off"): _fmt_bool,
 }
 
 # Sections this tool can synthesise from scratch when config.yaml
@@ -110,6 +117,19 @@ SECTION_TEMPLATES = {
             ("trx", "0", "             # Which TRX/receiver to drive (0 or 1)"),
             ("mode", "CW", "            # Mode set on the tuned TRX"),
             ("tune_drive", "0", "      # Tune-power percent; 0 = leave it to ExpertSDR"),
+        ],
+    ),
+    "tcp": (
+        "# Raw-TCP pass-through: the amp's own protocol on a TCP port, for apps\n"
+        "# written for a directly attached SPE (AetherSDR, SmartSDR for Mac's\n"
+        "# Amplifier tool). NO authentication: keep it to a trusted LAN.\n"
+        "# See README \"Raw TCP Pass-through\".\n",
+        [
+            ("enabled", "false", ""),
+            ("host", '"0.0.0.0"', "         # listen address; 127.0.0.1 or one LAN address to narrow it"),
+            ("port", "4002", "              # the LP-100A server uses 4001"),
+            ("max_clients", "4", "          # connections over this are closed at once"),
+            ("allow_power_off", "false", "  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)"),
         ],
     ),
 }

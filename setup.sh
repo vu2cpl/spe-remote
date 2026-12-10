@@ -21,8 +21,9 @@ echo "Installing dependencies..."
 venv/bin/pip install --upgrade pip
 venv/bin/pip install -r requirements.txt
 
-# First-time configuration: pick the amplifier's serial port and, if you
-# have one, the Flex radio. Existing settings are retained on later runs,
+# First-time configuration: pick the amplifier's serial port, the tune
+# radio (Flex, SunSDR/TCI or none) and the optional raw-TCP port. Existing
+# settings are retained on later runs,
 # so this only prompts once (delete .configured to run it again, or just
 # run ./configure.sh any time).
 if [ ! -f ".configured" ]; then
@@ -33,7 +34,7 @@ if [ ! -f ".configured" ]; then
     else
         echo ""
         echo "Skipping interactive configuration (no terminal attached)."
-        echo "Run ./configure.sh later to select the serial port and Flex radio."
+        echo "Run ./configure.sh later to select the serial port, radio and TCP port."
     fi
 else
     echo ""

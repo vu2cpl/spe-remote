@@ -118,9 +118,40 @@ def t4_new_sections_land_above_logging():
     check("t4 logging block intact", "logging:\n  level: INFO" in new)
 
 
+def t5_tcp_section_is_created():
+    """No committed config.yaml has a tcp: block, so turning the raw-TCP
+    port on always has to create one: defaults filled in, comment on top,
+    above logging:."""
+    new = _apply(PRE_RADIO, {("tcp", "enabled"): "true",
+                             ("tcp", "port"): "4003"})
+    tcp = keys_of(new, "tcp")
+    check("t5 tcp keys", tcp == {"enabled": "true", "host": '"0.0.0.0"',
+                                 "port": "4003", "max_clients": "4",
+                                 "allow_power_off": "false"}, str(tcp))
+    check("t5 tcp: before logging:",
+          new.index("\ntcp:") < new.index("\nlogging:"), new)
+    check("t5 tcp comment", "# Raw-TCP pass-through" in new
+          and "NO authentication" in new)
+
+
+def t6_tcp_key_added_to_hand_written_block():
+    """A tcp: block typed in by hand (here after logging:, the way the
+    README's snippet tends to get appended) gains a missing key in place,
+    and its other keys are substituted, not duplicated."""
+    src = PRE_RADIO + "tcp:\n  enabled: true\n  host: 0.0.0.0\n  port: 4002\n"
+    new = _apply(src, {("tcp", "allow_power_off"): "yes",
+                       ("tcp", "port"): "4004"})
+    tcp = keys_of(new, "tcp")
+    check("t6 key added, port substituted",
+          (tcp.get("allow_power_off"), tcp.get("port"), tcp.get("host"))
+          == ("true", "4004", "0.0.0.0"), str(tcp))
+    check("t6 one tcp block", new.count("\ntcp:") == 1)
+
+
 def main():
     for t in (t1_missing_sections_are_created, t2_missing_key_in_existing_section,
-              t3_existing_keys_still_substituted, t4_new_sections_land_above_logging):
+              t3_existing_keys_still_substituted, t4_new_sections_land_above_logging,
+              t5_tcp_section_is_created, t6_tcp_key_added_to_hand_written_block):
         t()
     print()
     if FAILURES:
