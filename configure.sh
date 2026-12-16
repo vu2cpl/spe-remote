@@ -5,6 +5,8 @@
 #   stable serial-port aliases and lets you pick the right one.
 # - It then asks which radio drives the orchestrated TUNE + band sweep:
 #   a FlexRadio (SmartSDR), a SunSDR / ExpertSDR3 (TCI), or none.
+# - With a tune radio set, it asks for the band plan (tuning ranges) the
+#   band sweep keeps to: Region 1, 2 or 3, India (VU), or none.
 # - Last, it offers the optional raw-TCP pass-through port for apps written
 #   for a directly attached amp (AetherSDR, SmartSDR for Mac).
 # - Existing values are offered as defaults: press Enter to keep them. So
@@ -208,6 +210,70 @@ fi
 echo
 
 # ---------------------------------------------------------------------------
+# Band plan for the sweep (only with a tune radio: no radio, no sweep)
+# ---------------------------------------------------------------------------
+region_label() {
+    case "$1" in
+        r1) echo "IARU Region 1" ;;
+        r2) echo "IARU Region 2" ;;
+        r3) echo "IARU Region 3" ;;
+        vu) echo "India (VU)" ;;
+        *) echo "none" ;;
+    esac
+}
+cur_region_raw="$(cur sweep.region)"
+cur_region="$(echo "$cur_region_raw" | tr '[:upper:]' '[:lower:]')"
+case "$cur_region" in
+    r1 | 1 | region1) cur_region="r1" ;;
+    r2 | 2 | region2) cur_region="r2" ;;
+    r3 | 3 | region3) cur_region="r3" ;;
+    vu | india | in) cur_region="vu" ;;
+    *) cur_region="none" ;;
+esac
+new_region="$cur_region"
+sweep_changes=()
+if [ "$new_kind" != "none" ]; then
+    cur_limits="$(cur sweep.limits_khz)"
+    echo "The band sweep tunes the SPE manual's sub-band points across a band."
+    echo "A band plan keeps it to the part of each band you use, so tuning is"
+    echo "quicker. These are tuning ranges, not your licence: you stay"
+    echo "responsible for transmitting only where you may. (kHz; the other"
+    echo "bands are the same in every plan.)"
+    echo "  1) IARU Region 1   160m 1810-2000  80m 3500-3800  40m 7000-7200  6m 50-54 MHz"
+    echo "  2) IARU Region 2   160m 1800-2000  80m 3500-4000  40m 7000-7300  6m 50-54 MHz"
+    echo "  3) IARU Region 3   160m 1800-2000  80m 3500-3900  40m 7000-7200  6m 50-54 MHz"
+    echo "  4) India (VU)      160m 1800-2000  80m 3500-3700  40m 7000-7200  6m 50-54 MHz"
+    echo "  5) none            full ham-band edges (80m to 4000, 40m to 7300)"
+    echo "  For other ranges, add sweep.limits_khz to config.yaml"
+    echo "  (README \"Band table\")."
+    if [ -n "$cur_limits" ]; then
+        echo "  config.yaml also has sweep.limits_khz ($cur_limits);"
+        echo "  those bands keep those limits whatever you pick here."
+    fi
+    read -rp "Band plan [current: $(region_label "$cur_region")]: " rsel
+    case "$(echo "$rsel" | tr '[:upper:]' '[:lower:]')" in
+        '') new_region="$cur_region" ;;
+        1 | r1) new_region="r1" ;;
+        2 | r2) new_region="r2" ;;
+        3 | r3) new_region="r3" ;;
+        4 | vu | india) new_region="vu" ;;
+        5 | none) new_region="none" ;;
+        *)
+            echo "  Invalid selection; keeping $(region_label "$cur_region")."
+            new_region="$cur_region"
+            ;;
+    esac
+    echo "  -> band plan: $(region_label "$new_region")"
+    echo
+    # Write it when it is a band plan, or when the file already has a
+    # region line (to set it to none). No region line + none = nothing to
+    # write: an absent region already means none.
+    if [ "$new_region" != "none" ] || [ -n "$cur_region_raw" ]; then
+        sweep_changes=("sweep.region=$new_region")
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Raw-TCP pass-through (optional)
 # ---------------------------------------------------------------------------
 cur_tcp_enabled="$(cur tcp.enabled)"
@@ -277,6 +343,7 @@ elif [ "$new_kind" = "tci" ]; then
         "tci.tune_drive=$new_tci_drive"
     )
 fi
+changes+=(${sweep_changes[@]+"${sweep_changes[@]}"})
 changes+=(${tcp_changes[@]+"${tcp_changes[@]}"})
 
 echo "=== Proposed changes to config.yaml ==="

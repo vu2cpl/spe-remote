@@ -105,9 +105,9 @@ _RAW_60M_MANUAL: List[int] = [
 #
 # Edges chosen to be the LOOSEST reasonable amateur allocation that
 # still excludes all the manual's clearly out-of-band entries — covers
-# US Extra and IARU R1. Narrower licences (VU: 80m 3500-3700, 40m
-# 7000-7200) set ``sweep.limits_khz`` in config.yaml, which trims the
-# sweep only; these edges still decide which band a radio freq is on.
+# every region. A station's own band plan (``sweep.region``, see
+# SWEEP_REGIONS below) or ``sweep.limits_khz`` trims the sweep only;
+# these edges still decide which band a radio freq is on.
 HAM_BAND_EDGES: dict[str, tuple[int, int]] = {
     "160m": (1800, 2000),
     "80m":  (3500, 4000),
@@ -121,6 +121,65 @@ HAM_BAND_EDGES: dict[str, tuple[int, int]] = {
     "10m":  (28000, 29700),
     "6m":   (50000, 54000),
 }
+
+
+# Band plans for the band sweep, chosen with ``sweep.region`` in
+# config.yaml (./configure.sh asks). Each maps a band to the (low_khz,
+# high_khz) the sweep stays inside; bands not listed keep HAM_BAND_EDGES.
+# Only 160m, 80m, 40m and 6m differ: 60/30/20/17/15/12/10m are the same in
+# every plan and already match HAM_BAND_EDGES.
+#
+# These are tuning ranges, picked by VU2CPL so a sweep covers the part of
+# each band a station in that region usually works. They make tuning
+# quicker. They are NOT a statement of current allocations, and they don't
+# check a licence: the operator stays responsible for transmitting only
+# where their licence allows. sweep.limits_khz overrides any band.
+SWEEP_REGIONS: dict[str, tuple[str, dict[str, tuple[int, int]]]] = {
+    "r1": ("IARU Region 1", {
+        "160m": (1810, 2000),
+        "80m":  (3500, 3800),
+        "40m":  (7000, 7200),
+        "6m":   (50000, 54000),
+    }),
+    "r2": ("IARU Region 2", {
+        "160m": (1800, 2000),
+        "80m":  (3500, 4000),
+        "40m":  (7000, 7300),
+        "6m":   (50000, 54000),
+    }),
+    "r3": ("IARU Region 3", {
+        "160m": (1800, 2000),
+        "80m":  (3500, 3900),
+        "40m":  (7000, 7200),
+        "6m":   (50000, 54000),
+    }),
+    "vu": ("India (VU)", {
+        "160m": (1800, 2000),
+        "80m":  (3500, 3700),
+        "40m":  (7000, 7200),
+        "6m":   (50000, 54000),
+    }),
+}
+
+_REGION_ALIASES = {
+    "r1": "r1", "1": "r1", "region1": "r1", "iaru1": "r1",
+    "r2": "r2", "2": "r2", "region2": "r2", "iaru2": "r2",
+    "r3": "r3", "3": "r3", "region3": "r3", "iaru3": "r3",
+    "vu": "vu", "india": "vu", "in": "vu",
+    "": "", "none": "", "off": "", "no": "", "false": "",
+}
+
+
+def region_key(name) -> str:
+    """Normalise a ``sweep.region`` value to a SWEEP_REGIONS key, or ""
+    for none. Raises ValueError for anything else."""
+    if name is None or name is False:
+        return ""
+    key = str(name).strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+    if key not in _REGION_ALIASES:
+        raise ValueError(f"unknown sweep region {name!r}; "
+                         f"use one of {sorted(SWEEP_REGIONS)} or none")
+    return _REGION_ALIASES[key]
 
 
 def band_for_freq(freq_mhz: float) -> Optional[str]:

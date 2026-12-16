@@ -50,6 +50,17 @@ logging:
 """
 
 
+# Like noderedpi4 after 2026-12-16: a hand-written sweep: block with only
+# limits_khz, appended after logging:.
+WITH_LIMITS = COMMITTED.rstrip("\n") + """
+
+sweep:
+  limits_khz:
+    80m: [3500, 3700]     # hand edit
+    40m: [7000, 7200]
+"""
+
+
 def check(label, cond, detail=""):
     if cond:
         print(f"[PASS] {label}")
@@ -95,6 +106,7 @@ def t1_tci_and_tcp_on_the_committed_config():
         "2",             # tune radio: SunSDR / TCI
         "192.168.1.50",  # TCI host
         "", "", "", "",  # port, TRX, mode, drive: keep
+        "",              # band plan: keep (none)
         "y",             # enable the raw-TCP port
         "", "", "",      # port, listen address, SWITCH OFF: defaults
         "y",             # apply
@@ -116,6 +128,8 @@ def t1_tci_and_tcp_on_the_committed_config():
     check("t1 comments kept", "# Which radio drives the orchestrated TUNE" in text
           and "# Raw-TCP pass-through" in text)
     cfg = loaded(text)
+    check("t1 band plan none: no sweep: section", "sweep" not in raw,
+          str(raw.get("sweep")))
     check("t1 server loads tci + tcp",
           (cfg.radio.kind, cfg.tci.host, cfg.tcp.enabled, cfg.tcp.port)
           == ("tci", "192.168.1.50", True, 4002),
@@ -133,11 +147,12 @@ def t2_none_and_no_tcp():
     check("t2 flex.enabled false", raw["flex"]["enabled"] is False)
     check("t2 no tcp: section added", "tcp" not in raw, str(raw.get("tcp")))
     check("t2 server: no radio", loaded(text).radio.kind == "none")
+    check("t2 no band-plan question without a radio", "Band plan" not in out)
 
 
 def t3_rerun_keeps_everything(text):
     """Enter at every prompt on a configured file changes nothing."""
-    out, new, rc = run(text, [""] * 12)
+    out, new, rc = run(text, [""] * 16)
     check("t3 exit 0", rc == 0, out[-400:])
     check("t3 nothing to do", "nothing to do" in out, out[-400:])
     check("t3 file unchanged", new == text)
@@ -149,6 +164,7 @@ def t4_bad_input_is_asked_again():
         "abc", "70000", "4993",       # port: two bad answers, then good
         "9", "1",                     # slice: out of range, then good
         "0", "200", "12",             # power: two bad answers, then good
+        "",                           # band plan: keep
         "y",                          # enable raw TCP
         "8888", "4003",               # the dashboard's port is refused
         "10.0.0 1", "192.168.1.169",  # a host with a space is refused
@@ -169,7 +185,7 @@ def t4_bad_input_is_asked_again():
 
 
 def t5_pre_radio_config_gets_flex():
-    out, text, rc = run(PRE_RADIO, ["", "1", "192.168.1.148", "", "", "", "", "y"])
+    out, text, rc = run(PRE_RADIO, ["", "1", "192.168.1.148", "", "", "", "", "", "y"])
     raw = yaml.safe_load(text)
     check("t5 exit 0", rc == 0, out[-400:])
     check("t5 radio block created", raw.get("radio") == {"kind": "flex"},
@@ -182,7 +198,7 @@ def t5_pre_radio_config_gets_flex():
 
 
 def t6_tcp_switched_off_keeps_settings(text):
-    out, new, rc = run(text, ["", "", "", "", "", "", "", "n", "y"])
+    out, new, rc = run(text, ["", "", "", "", "", "", "", "", "n", "y"])
     raw = yaml.safe_load(new)
     check("t6 exit 0", rc == 0, out[-400:])
     check("t6 tcp off, settings kept",
@@ -192,6 +208,65 @@ def t6_tcp_switched_off_keeps_settings(text):
     check("t6 server: tcp off", loaded(new).tcp.enabled is False)
 
 
+def t7_pick_india():
+    """Band plan 4 on a Flex config: a sweep: block with region: vu."""
+    out, text, rc = run(COMMITTED, ["", "", "", "", "", "", "4", "", "y"])
+    raw = yaml.safe_load(text)
+    check("t7 exit 0", rc == 0, out[-400:])
+    check("t7 question shown", "4) India (VU)" in out, out[-800:])
+    check("t7 region vu", raw.get("sweep") == {"region": "vu"},
+          str(raw.get("sweep")))
+    check("t7 sweep: above logging:",
+          text.index("\nsweep:") < text.index("\nlogging:"))
+    check("t7 template comment", "not a licence check" in text)
+    cfg = loaded(text)
+    lim = cfg.sweep.effective_limits()
+    check("t7 server: vu limits",
+          cfg.sweep.region == "vu" and lim["80m"] == (3500, 3700)
+          and lim["40m"] == (7000, 7200), str((cfg.sweep.region, lim)))
+    return text
+
+
+def t8_existing_limits_block():
+    """Region 1 on a file whose sweep: block has only limits_khz: region
+    goes into that block, the hand limits stay and still win."""
+    out, text, rc = run(WITH_LIMITS, ["", "", "", "", "", "", "1", "", "y"])
+    raw = yaml.safe_load(text)
+    check("t8 exit 0", rc == 0, out[-400:])
+    check("t8 limits_khz note shown", "also has sweep.limits_khz" in out
+          and "80m: [3500, 3700]" in out, out[-900:])
+    check("t8 region added, limits kept",
+          raw.get("sweep") == {"region": "r1",
+                               "limits_khz": {"80m": [3500, 3700],
+                                              "40m": [7000, 7200]}},
+          str(raw.get("sweep")))
+    check("t8 one sweep: section", text.count("\nsweep:") == 1)
+    check("t8 hand comment kept", "# hand edit" in text)
+    lim = loaded(text).sweep.effective_limits()
+    check("t8 limits_khz wins over the region",
+          lim["80m"] == (3500, 3700) and lim["160m"] == (1810, 2000), str(lim))
+
+
+def t9_back_to_none(text):
+    """none on a file with region: vu writes region: none."""
+    out, new, rc = run(text, ["", "", "", "", "", "", "5", "", "y"])
+    raw = yaml.safe_load(new)
+    check("t9 exit 0", rc == 0, out[-400:])
+    check("t9 region none", raw["sweep"]["region"] == "none", str(raw["sweep"]))
+    cfg = loaded(new)
+    check("t9 server: no limits", cfg.sweep.region == ""
+          and cfg.sweep.effective_limits() == {}, str(cfg.sweep))
+
+
+def t10_bad_choice_keeps(text):
+    """An unknown answer keeps the current plan (nothing to write)."""
+    out, new, rc = run(text, ["", "", "", "", "", "", "9", "", "y"])
+    check("t10 exit 0", rc == 0, out[-400:])
+    check("t10 message", "Invalid selection; keeping India (VU)" in out,
+          out[-600:])
+    check("t10 file unchanged", new == text)
+
+
 def main():
     configured = t1_tci_and_tcp_on_the_committed_config()
     t2_none_and_no_tcp()
@@ -199,6 +274,10 @@ def main():
     t4_bad_input_is_asked_again()
     t5_pre_radio_config_gets_flex()
     t6_tcp_switched_off_keeps_settings(configured)
+    india = t7_pick_india()
+    t8_existing_limits_block()
+    t9_back_to_none(india)
+    t10_bad_choice_keeps(india)
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURE(S): {FAILURES}")

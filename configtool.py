@@ -20,6 +20,7 @@ Supported keys:
   flex.enabled, flex.host, flex.port, flex.slice_rx, flex.tune_power_watts
   tci.host, tci.port, tci.trx, tci.mode, tci.tune_drive
   tcp.enabled, tcp.host, tcp.port, tcp.max_clients, tcp.allow_power_off
+  sweep.region                                    # r1 | r2 | r3 | vu | none
 
 A key whose section (or whose section's key) is missing from an older
 config.yaml is added rather than dropped — that's the Pi upgrade path,
@@ -77,6 +78,7 @@ SUPPORTED = {
     ("tcp", "port"): _fmt_int,
     ("tcp", "max_clients"): _fmt_int,
     ("tcp", "allow_power_off"): _fmt_bool,
+    ("sweep", "region"): _fmt_plain,
 }
 
 # Sections this tool can synthesise from scratch when config.yaml
@@ -130,6 +132,15 @@ SECTION_TEMPLATES = {
             ("port", "4002", "              # the LP-100A server uses 4001"),
             ("max_clients", "4", "          # connections over this are closed at once"),
             ("allow_power_off", "false", "  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)"),
+        ],
+    ),
+    "sweep": (
+        "# Band plan for the ATU band sweep: tuning ranges for r1 / r2 / r3 (IARU\n"
+        "# regions), vu (India), or none (full ham-band edges). A convenience,\n"
+        "# not a licence check. Per-band overrides go under limits_khz:\n"
+        "# (e.g. \"80m: [3500, 3700]\"). See README \"Band table\".\n",
+        [
+            ("region", "none", "            # r1 | r2 | r3 | vu | none"),
         ],
     ),
 }
@@ -287,6 +298,9 @@ def cmd_get(args):
         return
     if isinstance(val, bool):
         print("true" if val else "false")
+    elif isinstance(val, dict):
+        # e.g. sweep.limits_khz -> "80m: [3500, 3700], 40m: [7000, 7200]"
+        print(", ".join("%s: %s" % (k, v) for k, v in val.items()))
     else:
         print(val)
 

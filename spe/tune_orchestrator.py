@@ -313,7 +313,7 @@ class TuneOrchestrator:
 
             total = len(centers_khz)
             notes = []
-            if limit is not None:
+            if limit is not None and out_of_limit > 0:
                 notes.append(f"limited to {limit[0]}-{limit[1]} kHz, "
                              f"{out_of_limit} outside skipped")
             if out_of_band > 0:

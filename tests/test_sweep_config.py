@@ -51,6 +51,34 @@ check("no limits_khz key", load({}) == {})
 check("limits_khz not a map", load({"limits_khz": [3500, 3700]}) == {})
 check("default is empty", SweepConfig().limits_khz == {})
 
+
+def sweep(raw):
+    s = SweepConfig()
+    _load_sweep(s, raw)
+    return s
+
+
+s = sweep({"region": "VU"})
+check("region vu", s.region == "vu" and s.effective_limits() == {
+    "160m": (1800, 2000), "80m": (3500, 3700), "40m": (7000, 7200),
+    "6m": (50000, 54000)}, str(s.effective_limits()))
+check("aliases", [sweep({"region": v}).region
+                  for v in ("India", "r1", "Region 2", 3, "none", "")]
+      == ["vu", "r1", "r2", "r3", "", ""])
+s = sweep({"region": "r1", "limits_khz": {"80m": [3500, 3700]}})
+lim = s.effective_limits()
+check("limits_khz overrides the region",
+      lim["80m"] == (3500, 3700) and lim["40m"] == (7000, 7200)
+      and lim["160m"] == (1810, 2000), str(lim))
+check("describe names both", "IARU Region 1 + limits_khz for 80m" in s.describe(),
+      s.describe())
+s = sweep({"region": "mars"})
+check("unknown region: none, limits_khz still read",
+      s.region == "" and s.effective_limits() == {})
+check("no region, no limits: describe empty", sweep({}).describe() == "")
+check("limits only: custom", sweep({"limits_khz": {"80m": [3500, 3700]}})
+      .describe() == "custom: 80m 3500-3700 kHz")
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} FAILURE(S): {FAILURES}")

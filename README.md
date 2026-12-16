@@ -123,13 +123,18 @@ for you automatically the first time. You can also run it any time:
 
 On a Raspberry Pi it **lists the serial-port aliases under `/dev/serial/by-id/`
 and lets you pick the right one** — no need to hunt for the path by hand. Then
-it asks two optional questions:
+it asks these optional questions:
 
 1. **Which radio drives the orchestrated TUNE + band sweep:** a FlexRadio
    (SmartSDR: IP or auto-discovery, port, slice, tune power), a SunSDR /
    ExpertSDR3 (TCI: host, port, TRX, mode, tune drive), or **none**. It sets
    `radio.kind`, the key the server goes by, and keeps `flex.enabled` in step.
-2. **Whether to open the [raw-TCP pass-through](#raw-tcp-pass-through) port**
+2. **The band plan for the sweep** (only asked when a tune radio is set):
+   IARU Region 1, 2 or 3, India (VU), or none. A band plan is a set of
+   tuning ranges that keeps the sweep to the part of each band you use, so
+   tuning is quicker; it is not a licence check. It sets `sweep.region`. See
+   [Band table](#band-table).
+3. **Whether to open the [raw-TCP pass-through](#raw-tcp-pass-through) port**
    for apps such as AetherSDR (port, listen address, and whether a TCP client
    may switch the amp off). Answer **no** to leave it off.
 
@@ -193,13 +198,13 @@ tcp:
   max_clients: 4          # connections over this are closed at once
   allow_power_off: false  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)
 
-# Optional — every band sweeps in full when this section is absent. Limits a
-# band sweep to part of a band, for a licence narrower than the loose ham
-# edges spe-remote uses (see "Band table" below). kHz, [low, high].
+# Optional — every band sweeps in full when this section is absent. A band
+# plan keeps the sweep to the part of each band you use (tuning ranges, not a
+# licence check). ./configure.sh asks for the region. See "Band table" below.
 sweep:
-  limits_khz:
-    80m: [3500, 3700]     # India (VU): 80m is 3500-3700 kHz
-    40m: [7000, 7200]     # India (VU): 40m is 7000-7200 kHz
+  region: vu              # r1 | r2 | r3 (IARU regions) | vu (India) | none
+  limits_khz:             # optional per-band override, kHz [low, high]
+    80m: [3500, 3700]
 
 logging:
   level: INFO
@@ -381,7 +386,19 @@ If you want to pin a specific radio (multi-Flex shack) or skip the 5 s discovery
 
 The sub-band centers come from the SPE 1.5K-FA User Manual rev 3.2, Section 19 — 154 entries across 11 bands. spe-remote filters to in-amateur-band only by default (`HAM_BAND_EDGES` in `spe/spe_band_table.py`) so a sweep doesn't hit out-of-band freqs the rig refuses to TX. 60m has a special override because the manual's list predates the WRC-15 amateur 60m allocation; it sweeps the single freq at 5.357 MHz instead.
 
-Those edges are deliberately loose (80m 3500–4000, 40m 7000–7300) so they cover the widest allocations. If your licence is narrower, limit the sweep per band with `sweep.limits_khz` in `config.yaml` (see the config example above): a sweep of a listed band only visits the manual's sub-band centres inside the range, and says so in `SWEEP_STARTED` (`80m: 10 sub-bands (3.510–3.690 MHz) (limited to 3500-3700 kHz, 15 outside skipped; …)`). Bands not listed sweep in full. With VU limits, 80m sweeps 10 centres (3.510–3.690 MHz) and 40m 8 (7.013–7.188 MHz). The limit only trims the sweep: a single TUNE at the dial frequency and the band check (which band the radio is on) still use the full edges. The section isn't in the committed `config.yaml`, so add it by hand and restart the service; the server logs `Band sweep: 80m limited to 3500-3700 kHz` at start.
+Those edges are deliberately loose (80m 3500–4000, 40m 7000–7300). A **band plan** keeps the sweep to the part of each band a station usually works, so a sweep is shorter. Pick it with `./configure.sh` (it writes `sweep.region`), or set it by hand:
+
+| `sweep.region` | 160m | 80m | 40m | 6m |
+|---|---|---|---|---|
+| `r1` IARU Region 1 | 1810–2000 | 3500–3800 | 7000–7200 | 50000–54000 |
+| `r2` IARU Region 2 | 1800–2000 | 3500–4000 | 7000–7300 | 50000–54000 |
+| `r3` IARU Region 3 | 1800–2000 | 3500–3900 | 7000–7200 | 50000–54000 |
+| `vu` India | 1800–2000 | 3500–3700 | 7000–7200 | 50000–54000 |
+| `none` (or absent) | full edges | | | |
+
+(kHz. 60m, 30m, 20m, 17m, 15m, 12m and 10m are the same in every plan.) These are **tuning ranges for convenience, not a statement of current allocations**, and spe-remote doesn't check a licence: you stay responsible for transmitting only where you may. For other ranges, add `sweep.limits_khz` (per band `[low, high]` kHz); it overrides the region for that band.
+
+A sweep of a limited band only visits the manual's sub-band centres inside the range, and `SWEEP_STARTED` says how many it skipped (`80m: 10 sub-bands (3.510–3.690 MHz) (limited to 3500-3700 kHz, 15 outside skipped; …)`). With `vu`, 80m sweeps 10 centres (3.510–3.690 MHz) and 40m 8 (7.013–7.188 MHz); with `r1`, 80m sweeps 15 and 40m 8. The plan only trims the sweep: a single TUNE at the dial frequency and the band check (which band the radio is on) still use the full edges. The server logs the plan at start, e.g. `Band sweep band plan: India (VU): 160m 1800-2000, 80m 3500-3700, 40m 7000-7200, 6m 50000-54000 kHz`. A hand edit needs a restart (`sudo systemctl restart spe-remote`); `sudo ./install-service.sh --update` runs the configurator and restarts for you.
 
 ### Diagnostic / experimental tools
 

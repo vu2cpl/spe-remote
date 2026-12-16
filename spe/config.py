@@ -132,17 +132,41 @@ class TcpPassthroughConfig:
 
 @dataclass
 class SweepConfig:
-    """Per-band limits for the band sweep (spe/tune_orchestrator.py).
+    """Band plan for the band sweep (spe/tune_orchestrator.py).
 
-    ``limits_khz`` maps a band name to ``(low_khz, high_khz)``; a sweep of
-    that band only visits the manual's sub-band centres inside the range.
-    Bands not listed sweep every in-band centre, as before. For a licence
-    narrower than ``HAM_BAND_EDGES`` (VU: 80m is 3500-3700 kHz).
+    ``region`` picks a built-in band plan, a set of tuning ranges
+    (``SWEEP_REGIONS`` in spe/spe_band_table.py: r1, r2, r3, vu; "" = none).
+    These make tuning quicker; they are not a statement of allocations. ``limits_khz`` maps a
+    band name to ``(low_khz, high_khz)`` and overrides the region for that
+    band. A sweep of a limited band only visits the manual's sub-band
+    centres inside the range; other bands sweep every in-band centre.
 
-    Off unless a ``sweep:`` section sets it. Not in the committed
-    config.yaml, for the reason ``tcp:`` isn't (see TcpPassthroughConfig).
+    Off unless a ``sweep:`` section sets it (./configure.sh asks for the
+    region). Not in the committed config.yaml, for the reason ``tcp:``
+    isn't (see TcpPassthroughConfig).
     """
+    region: str = ""
     limits_khz: dict = field(default_factory=dict)
+
+    def effective_limits(self) -> dict:
+        """The region's limits with ``limits_khz`` laid over them."""
+        from spe.spe_band_table import SWEEP_REGIONS
+        limits = dict(SWEEP_REGIONS[self.region][1]) if self.region in SWEEP_REGIONS else {}
+        limits.update(self.limits_khz)
+        return limits
+
+    def describe(self) -> str:
+        """One line for the start log, e.g. ``India (VU): 160m 1800-2000,
+        80m 3500-3700, 40m 7000-7200 kHz``. Empty when nothing is limited."""
+        from spe.spe_band_table import SWEEP_REGIONS
+        limits = self.effective_limits()
+        if not limits:
+            return ""
+        name = SWEEP_REGIONS[self.region][0] if self.region in SWEEP_REGIONS else "custom"
+        if self.region and self.limits_khz:
+            name += " + limits_khz for " + ", ".join(self.limits_khz)
+        bands = ", ".join(f"{b} {lo}-{hi}" for b, (lo, hi) in limits.items())
+        return f"{name}: {bands} kHz"
 
 
 @dataclass
@@ -364,10 +388,15 @@ def _parse_limit(value):
 
 
 def _load_sweep(sweep: SweepConfig, raw: dict) -> None:
-    """Fill ``sweep.limits_khz`` from the ``sweep:`` section. An unknown
-    band or a bad range is skipped with a warning; the band then sweeps
-    in full rather than stopping the server."""
-    from spe.spe_band_table import BAND_TABLE
+    """Fill ``sweep`` from the ``sweep:`` section. An unknown region, an
+    unknown band or a bad range is skipped with a warning; the band then
+    sweeps in full rather than stopping the server."""
+    from spe.spe_band_table import BAND_TABLE, region_key
+    if "region" in raw:
+        try:
+            sweep.region = region_key(raw["region"])
+        except ValueError as e:
+            logger.warning(f"sweep.region: {e}; no band plan applied")
     limits = raw.get("limits_khz")
     if limits is None:
         return

@@ -128,7 +128,7 @@ def build_pdf(output_path):
     story.append(Spacer(1, 40))
 
     info_data = [
-        ["Version", "3.2.0 (per-band limits for the band sweep)"],
+        ["Version", "3.3.0 (band plan for the sweep, chosen at install)"],
         ["Platform", "Raspberry Pi / Linux / macOS"],
         ["Interface", "Web browser + MacExpert native"],
         ["Connection", "USB / RS-232 Serial"],
@@ -270,7 +270,9 @@ def build_pdf(output_path):
         "setup.sh runs it on the first install, and <b>sudo ./install-service.sh --update</b> "
         "runs it again and restarts the service. It asks for the amplifier's serial port "
         "(listing /dev/serial/by-id/ on a Pi), the radio that drives the orchestrated TUNE "
-        "(FlexRadio, SunSDR / TCI or none), and whether to open the raw-TCP pass-through port. "
+        "(FlexRadio, SunSDR / TCI or none), with a radio the band plan for the sweep "
+        "(tuning ranges for IARU Region 1, 2, 3 or India (VU); a convenience, not a licence "
+        "check), and whether to open the raw-TCP pass-through port. "
         "Press Enter to keep a saved value. It checks numbers as you type, shows a diff, "
         "and writes only after you confirm, keeping the file's comments.",
         style_body,
@@ -310,7 +312,8 @@ def build_pdf(output_path):
             ["tcp.host", "0.0.0.0", "Pass-through listen address"],
             ["tcp.port", "4002", "Pass-through TCP port"],
             ["tcp.max_clients", "4", "Pass-through connections allowed at once"],
-            ["sweep.limits_khz", "(none)", "Per band [low, high] kHz the sweep stays in"],
+            ["sweep.region", "none", "Band plan (tuning ranges): r1 / r2 / r3 / vu"],
+            ["sweep.limits_khz", "(none)", "Per band [low, high] kHz; overrides the region"],
             ["logging.level", "INFO", "DEBUG / INFO / WARNING / ERROR"],
         ],
         [4*cm, 2.5*cm, 7.5*cm], font_size=8,

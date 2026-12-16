@@ -2,11 +2,11 @@
 
 **Repo:** `~/projects/spe-remote` (canonical; the copy under `~/Documents/Claude/code/spe-remote` is stale, do not touch)
 **Branch:** `main`, clean, in sync with `origin/main`
-**Latest release:** `v3.2.0` — per-band limits for the band sweep, `sweep.limits_khz` (2026-12-16; see Releases). Before it, `v3.1.1`: `configure.sh` asks for the tune radio and the raw-TCP port (2026-12-10). **Every release must bump `__version__` in `spe/__init__.py`** (the update check compares it with the tag) — see Deployment → Release checklist.
-**Unreleased on main:** nothing — main = v3.2.0. **Open upstream:** none; #7 and #8 were approved and merged on 2026-12-08 (`8e33604`, `7709ec3`).
+**Latest release:** `v3.3.0` — band plan per region for the band sweep, asked by `configure.sh` (`sweep.region`: IARU Region 1/2/3, India (VU), none) (2026-12-16; see Releases). Before it, `v3.2.0`: per-band sweep limits, `sweep.limits_khz` (same day). **Every release must bump `__version__` in `spe/__init__.py`** (the update check compares it with the tag) — see Deployment → Release checklist.
+**Unreleased on main:** nothing — main = v3.3.0. **Open upstream:** none; #7 and #8 were approved and merged on 2026-12-08 (`8e33604`, `7709ec3`).
 **Pi (noderedpi4):** runs **v3.2.0** (`79f5039`, reports 3.2.0, `/api/update` `current: 3.2.0`) since **2026-12-16 11:41:36 IST** (stash/pull/pop + restart after a read showed no tune since 11:34; amp came back `(init) -> Stby`, raw TCP listening, both `Band sweep` lines). Before that, main `345c08b` from 11:32:24 the same morning: a `sweep:` block appended to its `config.yaml` (80m [3500, 3700], 40m [7000, 7200]; backup `~/spe-remote-config.yaml.bak-20261216`), restarted only after Manoj's 40m sweep (11:31:05–11:32:06) had finished, with the amp read as Stby/RX/0 W. **Sweep limits verified on air 2026-12-16** (Manoj, on `345c08b`): 40m 11:33:16–11:33:46 `8 sub-bands (7.013–7.188 MHz) (limited to 7000-7200 kHz, 4 outside skipped; …)` 8/8; 80m 11:33:56–11:34:33 `10 sub-bands (3.510–3.690 MHz) (limited to 3500-3700 kHz, 15 outside skipped; …)` 10/10; VFO restored both times. **Its `config.yaml` now has two local edits, `tcp:` and `sweep:`.** Before that: **v3.1.1** (`06d0175`, reports 3.1.1) since 2026-12-10 11:51:06 IST (updated with stash/pop), then `sudo ./install-service.sh --update` at 11:54:35 IST: Manoj kept every value; the only change was the quoting of `tcp.host` (`"0.0.0.0"`), and the service restarted clean (`kind=flex`, raw TCP listening), with the raw-TCP port **on** (`tcp:` appended to its `config.yaml`: `0.0.0.0:4002`, `max_clients` 4, `allow_power_off: false`). **The `tcp:` (and since 2026-12-16 `sweep:`) sections are local edits, so update the Pi with `git stash && git pull --ff-only && git stash pop && sudo systemctl restart spe-remote` from now on.** Pre-restart listen-only read: Stby / RX / 30m / 0 W, no tune; the amp came back `(init) -> Stby` 1 s after the start. Manoj ran it as one `ssh -t` line from the Mac (sudo on the Pi needs no password). Before that: **v3.0.4** (tag commit `a0d79f7`, reports 3.0.4) since 2026-11-17 05:03:25 IST; Manoj ran `git pull --ff-only && sudo systemctl restart spe-remote` himself. A listen-only read right after: state `Oper`/RX/30m, 0 W, no warnings, heartbeat `serial=up`. **Both 2026-11-17 restarts (04:44:43 `a83d017`, 05:03:25 the tag) happened with the amp reading OPERATE** (`(init) -> Oper` one second after each start; Manoj had said standby before the second). The amp stayed on both times. Two observations, not a rule: the stated procedure is still STANDBY or off, checked by a listen-only read first. Earlier: v3.0.3 (`ac8a80d`) from the Pi's reboot on 2026-11-16 about 15:24 IST, main `d5fd6ec` from 2026-11-15 20:08, v3.0.2, main `0c5a75a` from 2026-10-31, v3.0.1 from 2026-10-09.
 **Not applied here:** the Caddy TLS + login setup from PR #6; the server still binds `0.0.0.0:8888`.
-**Last commit:** handover: Pi on v3.2.0, sweep limits verified on air. Before it: the v3.2.0 release commit `79f5039`, `cc495ac` handover, `345c08b` per-band sweep limits.
+**Last commit:** the v3.3.0 release commit (band plan per region: `sweep.region`, `configure.sh` question, tests, docs, `__version__` 3.3.0, guide + PDF). Before it: `7f5a104` handover, the v3.2.0 release commit `79f5039`.
 **Date:** 2026-12-16
 
 ## What this project is
@@ -42,6 +42,10 @@ docs/                  protocol notes, Node-RED sample flow
 ```
 
 ## Releases
+
+- **v3.3.0 (2026-12-16)** — annotated tag on the release commit; https://github.com/vu2cpl/spe-remote/releases/tag/v3.3.0 — no assets, full release. Manoj: "cut a new release". A minor version: a new install question and config key.
+  - **Content:** band plan per region (`sweep.region`, `configure.sh` question; Recent work, "Band plan per region").
+  - **Release commit:** `__version__ = "3.3.0"`, guide Version row `3.3.0 (band plan for the sweep, chosen at install)`, guide gains a `sweep.region` row and the band-plan question in its configure paragraph, PDF regenerated (reportlab 5.1.3, Python 3.13 venv on HUB_NVME). No `requirements.txt`, systemd-unit or committed `config.yaml` change: `git pull --ff-only && sudo systemctl restart spe-remote`, then `sudo ./install-service.sh --update` to pick a band plan. An install with v3.2.0 `limits_khz` keeps them; they override the plan.
 
 - **v3.2.0 (2026-12-16)** — annotated tag on the release commit; https://github.com/vu2cpl/spe-remote/releases/tag/v3.2.0 — no assets, full release. Manoj: "cut a release". A minor version, because the sweep limits are a new (optional) feature, as with v3.1.0.
   - **Pi:** noderedpi4 on v3.2.0 since 2026-12-16 11:41:36 IST, `/api/update` `current: 3.2.0`. The limits were verified on air before the tag (40m 8/8, 80m 10/10 on `345c08b`).
@@ -84,6 +88,20 @@ docs/                  protocol notes, Node-RED sample flow
 - **v3.0.0 (2026-06-20)** — first tagged release, see Recent work 9.
 
 ## Recent work (newest first)
+
+**Band plan per region, chosen at install: `sweep.region` (2026-12-16, v3.3.0).** Manoj: "can we make this a selectable at install? vu stations needs only what i have now", then "but region 1 and 2 is different". The band edges for the plans were his call (`spe/spe_band_table.py` `SWEEP_REGIONS`, kHz):
+
+   | plan | 160m | 80m | 40m | 6m |
+   |---|---|---|---|---|
+   | `r1` IARU Region 1 | 1810–2000 | 3500–3800 | 7000–7200 | 50000–54000 |
+   | `r2` IARU Region 2 | 1800–2000 | 3500–4000 | 7000–7300 | 50000–54000 |
+   | `r3` IARU Region 3 | 1800–2000 | 3500–3900 | 7000–7200 | 50000–54000 |
+   | `vu` India | 1800–2000 | 3500–3700 | 7000–7200 | 50000–54000 |
+
+   - **Not allocations.** Manoj: "this is not as per current allocations, but to enable easy tuning only". Code comments, the configurator text, README and guide call them tuning ranges and say spe-remote doesn't check a licence. Sources looked at when building them: ARRL "Amateur frequencies outside the US" and the IARU R1 HF page (ITU gives Region 1 160m as 1810–1850 and no clear Region 1 6m range; Manoj chose 2000 and 54 MHz). A current WPC table for India was not found; Manoj gave the VU values (160m 1800–2000, 80m 3500–3700, 40m 7000–7200, 6m 50–54 MHz).
+   - **Config:** `sweep.region` (`r1`/`r2`/`r3`/`vu`/`none`; aliases `1`, `region 2`, `india` …; unknown = one WARNING, no plan). `sweep.limits_khz` from v3.2.0 still works and **overrides the region per band**. `SweepConfig.effective_limits()` merges them; the orchestrator is unchanged apart from writing the "limited to" note only when a step was actually skipped (a plan equal to the full edges, e.g. VU 160m, says nothing). Start log: one line, `Band sweep band plan: India (VU): 160m 1800-2000, 80m 3500-3700, 40m 7000-7200, 6m 50000-54000 kHz` (replaces v3.2.0's per-band lines).
+   - **configure.sh:** after the tune radio, only when a radio is set (no radio, no sweep): "Band plan [current: …]" with the four plans and their 160/80/40/6m ranges, 5) none. Enter keeps. Shows existing `limits_khz` and says they still win. Writes `sweep.region`; a file with no region line and the answer none gets nothing written. `configtool.py`: `sweep.region` key, a commented `sweep:` template (inserted above `logging:`), and `get` prints a map as `80m: [3500, 3700], 40m: [7000, 7200]`. Into an existing `sweep:` block (noderedpi4's, after `logging:`) the key goes after the block's last line, nested `limits_khz` lines included; YAML-valid, tested.
+   - **Tests:** `test_configure_script.py` t7–t10 (pick India on a Flex config; Region 1 into a hand `limits_khz` block, limits kept and winning; back to none; a bad answer keeps the plan), existing t1–t6 answer the new question; `test_sweep_config.py` region cases (aliases, merge, override, describe). All 14 files ALL PASS on the Mac (scratch venv, bash 3.2) and on noderedpi4.
 
 **Per-band sweep limits, `sweep.limits_khz` (2026-12-16, unreleased).** Manoj: "80m tuning sweep to be limited to 3500-3700 only", then "40m to 7.0-7.2" (the VU allocations). The sweep used `HAM_BAND_EDGES` (80m 3500–4000, 40m 7000–7300), so on 80m it keyed 25 sub-bands up to 3.990 MHz and on 40m 12 up to 7.288 MHz, most of them outside an Indian licence.
    - **Config, not a code change:** new optional `sweep:` section, `limits_khz: {band: [low, high]}` (also `"low-high"`; band case-insensitive, `80` = `80m`). Absent = every band sweeps in full, as before, so other installs (US 80m to 4000) are unchanged. Unknown band or bad range = one WARNING, that band sweeps in full; the server never stops on it. Not in the committed `config.yaml`, same reason as `updates:` / `tcp:`. `configtool.py` / `configure.sh` don't ask for it (a map, not a scalar); hand edit.
@@ -228,7 +246,7 @@ browser button
 - `amp.temperature_unit` C or F — must match the SPE front-panel setting.
 - `logging.level` INFO by default; DEBUG is loud (every serial write).
 - `updates.check` true by default (section may be absent) — the GitHub new-release check (24 h after a successful check, 1 h after a failed one; never on a `dev` version). Not in the committed `config.yaml` on purpose (see Recent work 1).
-- `sweep.limits_khz` empty by default (section may be absent): per-band `[low, high]` kHz the band sweep stays inside. noderedpi4 sets 80m 3500–3700 and 40m 7000–7200 (VU). Not in the committed `config.yaml`; hand edit, then restart.
+- `sweep.region` none by default (section may be absent): the band plan (tuning ranges) for the band sweep, `r1`/`r2`/`r3`/`vu`; `./configure.sh` asks for it when a tune radio is set. `sweep.limits_khz` (empty by default): per-band `[low, high]` kHz overrides on top. Neither is in the committed `config.yaml`.
 - `tcp.enabled` false by default (section may be absent; `host` 0.0.0.0, `port` 4002, `max_clients` 4, `allow_power_off` false): the raw-TCP pass-through, with no authentication. Not in the committed `config.yaml`, for the same reason as `updates:`. Since v3.1.1 `./configure.sh` (and `install-service.sh --update`) can add or change it; `max_clients` is still by hand.
 
 ## Deployment
