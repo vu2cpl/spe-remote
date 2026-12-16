@@ -193,6 +193,14 @@ tcp:
   max_clients: 4          # connections over this are closed at once
   allow_power_off: false  # forward a TCP client's SWITCH OFF (power ON is never reachable over TCP)
 
+# Optional — every band sweeps in full when this section is absent. Limits a
+# band sweep to part of a band, for a licence narrower than the loose ham
+# edges spe-remote uses (see "Band table" below). kHz, [low, high].
+sweep:
+  limits_khz:
+    80m: [3500, 3700]     # India (VU): 80m is 3500-3700 kHz
+    40m: [7000, 7200]     # India (VU): 40m is 7000-7200 kHz
+
 logging:
   level: INFO
 ```
@@ -372,6 +380,8 @@ If you want to pin a specific radio (multi-Flex shack) or skip the 5 s discovery
 ### Band table
 
 The sub-band centers come from the SPE 1.5K-FA User Manual rev 3.2, Section 19 — 154 entries across 11 bands. spe-remote filters to in-amateur-band only by default (`HAM_BAND_EDGES` in `spe/spe_band_table.py`) so a sweep doesn't hit out-of-band freqs the rig refuses to TX. 60m has a special override because the manual's list predates the WRC-15 amateur 60m allocation; it sweeps the single freq at 5.357 MHz instead.
+
+Those edges are deliberately loose (80m 3500–4000, 40m 7000–7300) so they cover the widest allocations. If your licence is narrower, limit the sweep per band with `sweep.limits_khz` in `config.yaml` (see the config example above): a sweep of a listed band only visits the manual's sub-band centres inside the range, and says so in `SWEEP_STARTED` (`80m: 10 sub-bands (3.510–3.690 MHz) (limited to 3500-3700 kHz, 15 outside skipped; …)`). Bands not listed sweep in full. With VU limits, 80m sweeps 10 centres (3.510–3.690 MHz) and 40m 8 (7.013–7.188 MHz). The limit only trims the sweep: a single TUNE at the dial frequency and the band check (which band the radio is on) still use the full edges. The section isn't in the committed `config.yaml`, so add it by hand and restart the service; the server logs `Band sweep: 80m limited to 3500-3700 kHz` at start.
 
 ### Diagnostic / experimental tools
 

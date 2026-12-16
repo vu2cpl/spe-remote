@@ -132,7 +132,10 @@ def main() -> None:
         serial_handler=serial_handler,
         radio_controller=radio_controller,
         on_status=AmplifierWebSocket.broadcast_tune_event,
+        sweep_limits=config.sweep.limits_khz,
     )
+    for _band, (_lo, _hi) in config.sweep.limits_khz.items():
+        logger.info("Band sweep: %s limited to %d-%d kHz", _band, _lo, _hi)
     logger.info(
         "Radio control: kind=%s — connects on Sweep-menu open / tune start",
         config.radio.kind,

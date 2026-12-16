@@ -155,8 +155,12 @@ class TuneOrchestrator:
         serial_handler: SerialHandler,
         radio_controller: RadioController,
         on_status: Optional[StatusCallback] = None,
+        sweep_limits: Optional[dict] = None,
     ):
         self.serial = serial_handler
+        # Per-band (low_khz, high_khz) from config.yaml's sweep.limits_khz:
+        # a band sweep only visits sub-band centres inside its range.
+        self.sweep_limits = dict(sweep_limits or {})
         # The connection is opened on demand via the controller (see
         # _acquire_radio / _release_radio), not held for the server's life.
         # The controller also knows the active backend, channel, and power.
@@ -283,10 +287,19 @@ class TuneOrchestrator:
             # Band name is validated by _resolve_sweep_band, so these
             # lookups can't raise.
             centers_khz = lookup_band(band)
-            if not centers_khz:
-                self._status("FAIL", f"{band}: no in-band sub-bands to sweep")
-                return False
             raw_total = len(lookup_band(band, in_band_only=False))
+            out_of_band = raw_total - len(centers_khz)
+            limit = self.sweep_limits.get(band)
+            if limit is not None:
+                in_band = len(centers_khz)
+                centers_khz = [f for f in centers_khz
+                               if limit[0] <= f <= limit[1]]
+                out_of_limit = in_band - len(centers_khz)
+            if not centers_khz:
+                why = ("inside the sweep limit "
+                       f"{limit[0]}-{limit[1]} kHz" if limit else "in-band")
+                self._status("FAIL", f"{band}: no sub-bands {why} to sweep")
+                return False
 
             snap = self._snapshot(radio)
 
@@ -299,9 +312,14 @@ class TuneOrchestrator:
             was_operate = stby
 
             total = len(centers_khz)
-            skipped = raw_total - total
-            note = (f" ({skipped} out-of-band entries from the manual skipped)"
-                    if skipped > 0 else "")
+            notes = []
+            if limit is not None:
+                notes.append(f"limited to {limit[0]}-{limit[1]} kHz, "
+                             f"{out_of_limit} outside skipped")
+            if out_of_band > 0:
+                notes.append(f"{out_of_band} out-of-band entries from the "
+                             "manual skipped")
+            note = f" ({'; '.join(notes)})" if notes else ""
             self._status(
                 "SWEEP_STARTED",
                 f"{band}: {total} sub-bands "

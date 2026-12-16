@@ -105,9 +105,9 @@ _RAW_60M_MANUAL: List[int] = [
 #
 # Edges chosen to be the LOOSEST reasonable amateur allocation that
 # still excludes all the manual's clearly out-of-band entries — covers
-# US Extra, IARU R1, and VU privileges. Operators on tighter regional
-# allocations should know they may need to ignore some sub-band cycles
-# the sweep schedules.
+# US Extra and IARU R1. Narrower licences (VU: 80m 3500-3700, 40m
+# 7000-7200) set ``sweep.limits_khz`` in config.yaml, which trims the
+# sweep only; these edges still decide which band a radio freq is on.
 HAM_BAND_EDGES: dict[str, tuple[int, int]] = {
     "160m": (1800, 2000),
     "80m":  (3500, 4000),

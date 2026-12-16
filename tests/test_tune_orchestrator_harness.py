@@ -128,7 +128,7 @@ class FakeController:
 
 
 def make(op_status="Stby", band="20m", freq="14.074000", oper_works=True,
-         radio_none=False, mode="USB"):
+         radio_none=False, mode="USB", sweep_limits=None):
     serial = FakeSerial(op_status, band, oper_works)
     radio = FakeRadio(serial, freq, mode)
     ctrl = FakeController(radio)
@@ -138,7 +138,8 @@ def make(op_status="Stby", band="20m", freq="14.074000", oper_works=True,
         ctrl.connect = _none
     phases = []
     orch = TuneOrchestrator(serial, ctrl,
-                            on_status=lambda p, m: phases.append((p, m)))
+                            on_status=lambda p, m: phases.append((p, m)),
+                            sweep_limits=sweep_limits)
     return orch, serial, radio, phases
 
 
@@ -333,13 +334,84 @@ async def t10_radio_unreachable():
     check("t10 amp untouched", serial.state.op_status == "Oper")
 
 
+def swept(phases):
+    """Sub-band freqs (MHz) the sweep stepped through, from SWEEP_STEP."""
+    return [float(m.split(": ")[1].split()[0])
+            for p, m in phases if p == "SWEEP_STEP"]
+
+
+VU_LIMITS = {"80m": (3500, 3700), "40m": (7000, 7200)}
+
+
+async def t14_80m_sweep_limit():
+    """80m limited to 3500-3700 kHz: 10 centres, 3.510-3.690 MHz."""
+    orch, serial, radio, phases = make(band="80m", freq="3.573000",
+                                       sweep_limits=VU_LIMITS)
+    ok = await orch.tune_band("80m")
+    fs = swept(phases)
+    check("t14 sweep succeeds", ok, str(phases))
+    check("t14 ten sub-bands 3.510-3.690",
+          len(fs) == 10 and abs(fs[0] - 3.51) < 1e-9
+          and abs(fs[-1] - 3.69) < 1e-9, str(fs))
+    check("t14 nothing above 3.700", all(f <= 3.7 for f in fs), str(fs))
+    check("t14 SWEEP_STARTED names the limit",
+          any(p == "SWEEP_STARTED" and "limited to 3500-3700 kHz" in m
+              and "15 outside skipped" in m for p, m in phases),
+          str(phases))
+    check("t14 tune keyed per sub-band",
+          serial.commands.count("tune") == 10, str(serial.commands))
+
+
+async def t15_40m_sweep_limit():
+    """40m limited to 7000-7200 kHz: 8 centres, 7.013-7.188 MHz."""
+    orch, serial, radio, phases = make(band="40m", freq="7.074000",
+                                       sweep_limits=VU_LIMITS)
+    ok = await orch.tune_band("40m")
+    fs = swept(phases)
+    check("t15 sweep succeeds", ok, str(phases))
+    check("t15 eight sub-bands 7.013-7.188",
+          len(fs) == 8 and abs(fs[0] - 7.013) < 1e-9
+          and abs(fs[-1] - 7.188) < 1e-9, str(fs))
+    check("t15 nothing above 7.200", all(f <= 7.2 for f in fs), str(fs))
+
+
+async def t16_unlimited_band_unchanged():
+    """A band with no limit (20m) still sweeps all 7 in-band centres."""
+    orch, serial, radio, phases = make(sweep_limits=VU_LIMITS)
+    ok = await orch.tune_band("20m")
+    fs = swept(phases)
+    check("t16 sweep succeeds", ok, str(phases))
+    check("t16 seven 20m sub-bands", len(fs) == 7, str(fs))
+    check("t16 no limit note",
+          not any(p == "SWEEP_STARTED" and "limited" in m
+                  for p, m in phases), str(phases))
+
+
+async def t17_limit_leaves_nothing():
+    """A limit with no centre inside FAILs before the amp is touched."""
+    orch, serial, radio, phases = make(op_status="Oper", band="80m",
+                                       freq="3.573000",
+                                       sweep_limits={"80m": (3995, 3999)})
+    ok = await orch.tune_band("80m")
+    check("t17 refused", not ok)
+    check("t17 FAIL names the limit",
+          any(p == "FAIL" and "3995-3999 kHz" in m for p, m in phases),
+          str(phases))
+    check("t17 nothing keyed", "tune" not in serial.commands,
+          str(serial.commands))
+    check("t17 amp untouched", serial.state.op_status == "Oper"
+          and "oper" not in serial.commands, str(serial.commands))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
               t6_stop_mid_sweep_restores_operate, t7_single_operate_restore,
               t8_unknown_band, t9_channel_unknown_trusts_request,
               t10_radio_unreachable, t11_digu_tunes_in_cw,
-              t12_cw_mode_untouched, t13_restore_failure_is_not_vfo_restored):
+              t12_cw_mode_untouched, t13_restore_failure_is_not_vfo_restored,
+              t14_80m_sweep_limit, t15_40m_sweep_limit,
+              t16_unlimited_band_unchanged, t17_limit_leaves_nothing):
         await t()
     print()
     if FAILURES:

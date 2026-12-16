@@ -131,6 +131,21 @@ class TcpPassthroughConfig:
 
 
 @dataclass
+class SweepConfig:
+    """Per-band limits for the band sweep (spe/tune_orchestrator.py).
+
+    ``limits_khz`` maps a band name to ``(low_khz, high_khz)``; a sweep of
+    that band only visits the manual's sub-band centres inside the range.
+    Bands not listed sweep every in-band centre, as before. For a licence
+    narrower than ``HAM_BAND_EDGES`` (VU: 80m is 3500-3700 kHz).
+
+    Off unless a ``sweep:`` section sets it. Not in the committed
+    config.yaml, for the reason ``tcp:`` isn't (see TcpPassthroughConfig).
+    """
+    limits_khz: dict = field(default_factory=dict)
+
+
+@dataclass
 class AppConfig:
     serial: SerialConfig = field(default_factory=SerialConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
@@ -141,6 +156,7 @@ class AppConfig:
     radio: RadioConfig = field(default_factory=RadioConfig)
     updates: UpdatesConfig = field(default_factory=UpdatesConfig)
     tcp: TcpPassthroughConfig = field(default_factory=TcpPassthroughConfig)
+    sweep: SweepConfig = field(default_factory=SweepConfig)
     log_level: str = "INFO"
 
 
@@ -328,6 +344,53 @@ def _load_tcp(tcp: TcpPassthroughConfig, raw: dict) -> None:
         setattr(tcp, key, value)
 
 
+def _parse_limit(value):
+    """``[3500, 3700]`` or ``"3500-3700"`` -> ``(3500, 3700)``, else None."""
+    if isinstance(value, str):
+        parts = value.replace(" ", "").split("-")
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        return None
+    if len(parts) != 2:
+        return None
+    try:
+        low, high = (int(float(x)) for x in parts)
+    except (TypeError, ValueError):
+        return None
+    if any(isinstance(x, bool) for x in parts) or low >= high:
+        return None
+    return (low, high)
+
+
+def _load_sweep(sweep: SweepConfig, raw: dict) -> None:
+    """Fill ``sweep.limits_khz`` from the ``sweep:`` section. An unknown
+    band or a bad range is skipped with a warning; the band then sweeps
+    in full rather than stopping the server."""
+    from spe.spe_band_table import BAND_TABLE
+    limits = raw.get("limits_khz")
+    if limits is None:
+        return
+    if not isinstance(limits, dict):
+        logger.warning(f"sweep.limits_khz: {limits!r} is not a band map; ignored")
+        return
+    for band, value in limits.items():
+        key = str(band).strip().lower()
+        if key not in BAND_TABLE and key + "m" in BAND_TABLE:
+            key += "m"
+        if key not in BAND_TABLE:
+            logger.warning(f"sweep.limits_khz: unknown band {band!r}; ignored")
+            continue
+        rng = _parse_limit(value)
+        if rng is None:
+            logger.warning(
+                f"sweep.limits_khz.{band}: {value!r} is not [low, high] kHz "
+                f"with low < high; {key} sweeps in full"
+            )
+            continue
+        sweep.limits_khz[key] = rng
+
+
 def load_config(path: str = "config.yaml") -> AppConfig:
     config = AppConfig()
     config_path = Path(path)
@@ -387,6 +450,9 @@ def load_config(path: str = "config.yaml") -> AppConfig:
 
         if isinstance(raw.get("tcp"), dict):
             _load_tcp(config.tcp, raw["tcp"])
+
+        if isinstance(raw.get("sweep"), dict):
+            _load_sweep(config.sweep, raw["sweep"])
 
         if "logging" in raw:
             config.log_level = raw["logging"].get("level", "INFO")
