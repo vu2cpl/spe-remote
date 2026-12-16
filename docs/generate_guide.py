@@ -128,7 +128,7 @@ def build_pdf(output_path):
     story.append(Spacer(1, 40))
 
     info_data = [
-        ["Version", "3.1.1 (configure.sh sets the tune radio and the raw-TCP port)"],
+        ["Version", "3.2.0 (per-band limits for the band sweep)"],
         ["Platform", "Raspberry Pi / Linux / macOS"],
         ["Interface", "Web browser + MacExpert native"],
         ["Connection", "USB / RS-232 Serial"],
@@ -310,6 +310,7 @@ def build_pdf(output_path):
             ["tcp.host", "0.0.0.0", "Pass-through listen address"],
             ["tcp.port", "4002", "Pass-through TCP port"],
             ["tcp.max_clients", "4", "Pass-through connections allowed at once"],
+            ["sweep.limits_khz", "(none)", "Per band [low, high] kHz the sweep stays in"],
             ["logging.level", "INFO", "DEBUG / INFO / WARNING / ERROR"],
         ],
         [4*cm, 2.5*cm, 7.5*cm], font_size=8,
