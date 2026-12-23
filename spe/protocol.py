@@ -109,6 +109,31 @@ _MODEL_RE = re.compile(r"^\d{2}K$")
 # field-offset drift on new firmwares without spamming the log.
 _logged_first_parse = False
 
+# The table at the bottom of the amp's home screen, as the RCU display
+# frame carries it: two 40-character rows, headings above values, e.g.
+#   IN |BAND|ANT|BNK| CAT | OUT | SWR | TEMP
+#    1 | 40m| 1 | A |FLEX | LOW |--.--| 29.C
+_HOME_HEADINGS = re.compile(r"IN .BAND.ANT.BNK. CAT .", re.DOTALL)
+_LCD_COLUMNS = 40
+
+
+def parse_home_screen(payload: bytes) -> tuple[str, str] | None:
+    """``(input, CAT type)`` from an RCU display payload, e.g. ``("1",
+    "FLEX")``: the amp's selected input and the CAT type set for it.
+    None when the screen shows anything else (menus, another layout) or
+    the frame is cut short. Display characters are ASCII minus 0x20."""
+    text = "".join(chr((b + 0x20) & 0xFF) for b in payload)
+    m = _HOME_HEADINGS.search(text)
+    if m is None:
+        return None
+    row = text[m.start() + _LCD_COLUMNS:m.start() + 2 * _LCD_COLUMNS]
+    if len(row) < _LCD_COLUMNS:
+        return None
+    port, cat = row[0:3].strip(), row[17:22].strip()
+    if not port.isdigit() or not cat.isascii() or not cat.isprintable():
+        return None
+    return port, cat
+
 
 @dataclass
 class AmplifierState:

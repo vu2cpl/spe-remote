@@ -67,7 +67,7 @@ import serial.tools.list_ports
 from spe.config import SerialConfig, PollingConfig
 from spe.protocol import (
     CMD_REQUEST, CMD_RCU_ON, CMD_RCU_OFF, COMMANDS,
-    RESP_STATUS_CNT, RESP_RCU_TYPE,
+    RESP_STATUS_CNT, RESP_RCU_TYPE, parse_home_screen,
     AmplifierState, parse_status,
 )
 
@@ -283,6 +283,10 @@ class SerialHandler:
         # presence heartbeat would flip to serial:"down" even though the
         # amp is fine. Exposed via ``last_rcu_age``.
         self._last_rcu_at: float = 0.0
+        # The amp input the FlexRadio is on, learned from the amp's own
+        # home screen: whichever input it last showed with "CAT FLEX".
+        # None until it has shown that.
+        self.flex_input: Optional[str] = None
         # The last CSV frame that parsed cleanly, exactly as the amp sent it
         # (sync to LF: 76 bytes on a 1.5K-FA). The raw-TCP pass-through replays it
         # to its clients' status requests. Exposed via ``last_csv_frame``.
@@ -1163,6 +1167,11 @@ class SerialHandler:
         now = time.monotonic()
         self._note_amp_frame(now)
         self._last_rcu_at = now
+        home = parse_home_screen(payload)
+        if home is not None and home[1] == "FLEX" and home[0] != self.flex_input:
+            self.flex_input = home[0]
+            logger.info("FlexRadio is on amp input %s (display: CAT FLEX)",
+                        self.flex_input)
         # Track the TUNE LED state directly from the RCU LCD frame —
         # byte 4 bit 6 (mask 0x40). CLEAR = LED on (amp is in TUNE
         # mode, covers both "waiting for carrier" and "ATU sweeping").

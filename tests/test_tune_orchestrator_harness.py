@@ -44,6 +44,7 @@ class FakeState:
     def __init__(self, op_status="Stby", band="20m"):
         self.op_status = op_status
         self.band = band
+        self.input = "1"
         # What the amp's CSV status says once a tune ends (see
         # FakeRadio's outcomes, which set these).
         self.swr = " 0.00"
@@ -67,6 +68,8 @@ class FakeSerial:
         # test (or the "stale" outcome) says otherwise.
         self.last_rcu_age = 0.0
         self.last_state_age = 0.0
+        # Amp input whose display line says "CAT FLEX" (None = never seen).
+        self.flex_input = None
 
     def send_command(self, command):
         self.commands.append(command)
@@ -763,6 +766,93 @@ async def t35_single_tune_checks_band_too():
           and "amp is on 40m, radio on 20m" in phases[-1][1], str(phases))
 
 
+async def t36_other_input_same_band():
+    """Both radios on 20m, amp on the other radio's input: the bands
+    agree, but the Flex isn't on that input. Nothing keyed."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    serial.flex_input, serial.state.input = "1", "2"
+    ok = await orch.tune_band("20m")
+    p, m = phases[-1]
+    check("t36 returns False", not ok, str(phases))
+    check("t36 no TUNE key, no carrier", "tune" not in serial.commands
+          and ("carrier", True) not in radio.calls, str(serial.commands))
+    check("t36 closing FAIL names both inputs", p == "FAIL"
+          and "amp is on input 2, the Flex is on input 1" in m, str(m))
+    check("t36 no retry", "TUNE_RETRY" not in names(phases))
+    check("t36 VFO and OPERATE restored", {"VFO_RESTORED", "OPER_RESTORED"}
+          <= set(names(phases)), str(names(phases)))
+
+
+async def t37_follows_where_flex_is():
+    """The Flex is on input 2: input 2 tunes, input 1 doesn't."""
+    orch, serial, radio, phases = make()
+    serial.flex_input = serial.state.input = "2"
+    check("t37 tunes on input 2", await orch.tune_single(), str(phases))
+    serial.state.input = "1"
+    ok = await orch.tune_single()
+    check("t37 refuses on input 1", not ok
+          and "amp is on input 1, the Flex is on input 2" in phases[-1][1],
+          str(phases[-1]))
+
+
+async def t38_flex_never_shown():
+    """The display never said CAT FLEX (another CAT type): no input check."""
+    orch, serial, radio, phases = make()
+    serial.state.input = "2"
+    check("t38 tunes", await orch.tune_single(), str(phases))
+
+
+async def t39_input_checked_without_band_check():
+    orch, serial, radio, phases = make(band="40m", band_check=False)
+    serial.flex_input, serial.state.input = "1", "2"
+    ok = await orch.tune_single()
+    check("t39 refuses, nothing keyed", not ok
+          and "tune" not in serial.commands
+          and "input 2" in phases[-1][1], str(phases))
+
+
+async def t40_input_changes_mid_carrier():
+    """Someone presses INPUT with the carrier on: cut it, stop."""
+    orch, serial, radio, phases = make(band="10m", freq="28.074000")
+    serial.flex_input = "1"
+    radio.plan[28.05] = ["hang"]
+    real = radio.tune_carrier
+
+    async def flip(on):
+        await real(on)
+        if on:
+            asyncio.get_event_loop().call_later(
+                0.1, setattr, serial.state, "input", "2")
+    radio.tune_carrier = flip
+    ok = await orch.tune_band("10m")
+    p, m = phases[-1]
+    check("t40 closing FAIL, carrier cut", not ok and p == "FAIL"
+          and "amp switched from input 1 to input 2 during the tune" in m
+          and "carrier cut" in m, str(m))
+    check("t40 one try, carrier off", serial.commands.count("tune") == 1
+          and radio.calls.count(("carrier", False)) == 1, str(radio.calls))
+
+
+async def t41_other_radio_kind():
+    """A SunSDR (TCI) does the tuning: where the Flex is doesn't matter."""
+    orch, serial, radio, phases = make()
+    orch.radio_controller.kind = "tci"
+    serial.flex_input, serial.state.input = "1", "2"
+    check("t41 tunes", await orch.tune_single(), str(phases))
+
+
+async def t42_input_named_before_band():
+    """Manoj's 2026-12-23 test: input 2, other radio on 60m. The message
+    names the input, not a CAT fault."""
+    orch, serial, radio, phases = make(band="60m", freq="7.113700")
+    radio.amp_follows = False
+    serial.flex_input, serial.state.input = "1", "2"
+    ok = await orch.tune_band("60m")
+    m = phases[-1][1]
+    check("t42 names the input", not ok and "amp is on input 2" in m
+          and "CAT link" not in m, str(m))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
@@ -784,7 +874,11 @@ async def main():
               t30_amp_not_following_keys_nothing,
               t31_amp_follows_late, t32_amp_leaves_band_mid_carrier,
               t33_band_check_off, t34_stale_status_keys_nothing,
-              t35_single_tune_checks_band_too):
+              t35_single_tune_checks_band_too,
+              t36_other_input_same_band, t37_follows_where_flex_is,
+              t38_flex_never_shown, t39_input_checked_without_band_check,
+              t40_input_changes_mid_carrier, t41_other_radio_kind,
+              t42_input_named_before_band):
         await t()
     print()
     if FAILURES:

@@ -117,7 +117,12 @@ TUNE_EXIT_TIMEOUT = 15.0
 # follows gets AMP_BAND_TIMEOUT to catch up with a fresh band change;
 # CSV status polls run every 1 s when idle.
 AMP_BAND_TIMEOUT = 5.0
-# A CSV frame older than this can't vouch for the amp's band.
+# The same wait covers the input check: with radio.kind flex, the amp must
+# be on the input its own display showed as "CAT FLEX" (SerialHandler.
+# flex_input; no check until it has shown one). On the other input it
+# follows the other radio, and the Flex's carrier goes to a port that
+# isn't selected.
+# A CSV frame older than this can't vouch for the amp's band or input.
 AMP_STATE_FRESH = 3.0
 
 # How often we poll ``serial.last_tune_active`` during the wait
@@ -239,6 +244,9 @@ class TuneOrchestrator:
         # check is off, or the radio's freq is unknown or outside every
         # ham band.
         self._expect_band: Optional[str] = None
+        # Input the amp was on when the cycle started; it must not change
+        # while the carrier is on.
+        self._expect_input: Optional[str] = None
         # The connection is opened on demand via the controller (see
         # _acquire_radio / _release_radio), not held for the server's life.
         # The controller also knows the active backend, channel, and power.
@@ -360,7 +368,7 @@ class TuneOrchestrator:
         (Manoj, 2026-12-23). The sweep stops early only on stop() or on a
         fault that would fail every sub-band (amp left STBY, radio link
         error, carrier-off failed, display frames lost, amp stuck in
-        TUNE, amp not on the radio's band).
+        TUNE, amp not on the radio's input or band).
 
         Returns True on SWEEP_DONE (every sub-band passed). False if any
         sub-band failed (the sweep then ends in FAIL naming them) or the
@@ -625,8 +633,8 @@ class TuneOrchestrator:
             except Exception as e:
                 return self._cycle_fail(f"radio setup: {e}", fatal=True)
 
-            # ----- The amp must be on the radio's band --------------
-            problem = await self._wait_for_amp_band(radio, freq_mhz)
+            # ----- The amp must be on the radio's input and band ----
+            problem = await self._wait_for_amp_on_radio(radio, freq_mhz)
             if problem:
                 return self._cycle_fail(problem, fatal=True)
 
@@ -810,7 +818,7 @@ class TuneOrchestrator:
             if req not in ("", "auto", "current") and key != radio_band:
                 note = f" — overriding the requested {requested.strip()}"
             if amp_band in BAND_TABLE and amp_band != radio_band:
-                # Only a note here: _wait_for_amp_band gives the amp time
+                # Only a note here: _wait_for_amp_on_radio gives the amp time
                 # to follow and refuses to key if it doesn't.
                 note += (f" (amp currently shows {amp_band}; "
                          + ("it must follow before anything is keyed)"
@@ -976,50 +984,73 @@ class TuneOrchestrator:
         * no RCU display frame for ``RCU_STALE_TIMEOUT``. The TUNE LED
           bit is then frozen, so waiting out the full timeout would only
           leave the carrier on blind;
-        * the amp has left the radio's band (``_expect_band``)."""
+        * the amp has left the radio's band (``_expect_band``) or
+          changed input (``_expect_input``)."""
         age = self.serial.last_rcu_age
         if age > RCU_STALE_TIMEOUT:
             raise _CarrierFault(
                 "no display frame from the amp "
                 + ("yet" if age == float("inf") else f"for {age:.1f} s")
                 + ", so the TUNE LED can't be seen")
+        port = self.serial.state.input
+        if self._expect_input is not None and port != self._expect_input:
+            raise _CarrierFault(f"amp switched from input {self._expect_input} "
+                                f"to input {port} during the tune")
         band = self.serial.state.band
         if self._expect_band is not None and band != self._expect_band:
             raise _CarrierFault(f"amp changed to {band} during the tune, "
                                 f"radio on {self._expect_band}")
 
-    async def _wait_for_amp_band(self, radio: RadioConnection,
-                                 freq_mhz: Optional[float]) -> str:
-        """Wait up to ``AMP_BAND_TIMEOUT`` for the amp to report the band
-        the radio is on, and remember it for ``_guard_carrier``. Returns
-        "" when it does (or there is nothing to compare), else why not.
-        Nothing has been keyed at this point."""
-        self._expect_band = None
-        if not self.band_check:
-            return ""
-        freq = freq_mhz
-        if freq is None:
-            freq = await self._wait_for_radio_freq(radio)
-        want = band_for_freq(freq) if freq is not None else None
-        if want is None:
-            return ""
+    def _flex_input(self) -> Optional[str]:
+        """The amp input the Flex is on, as the amp's display showed it.
+        None when it hasn't, or another kind of radio does the tuning."""
+        if self.radio_controller.kind != "flex":
+            return None
+        return self.serial.flex_input
+
+    async def _wait_for_amp_on_radio(self, radio: RadioConnection,
+                                     freq_mhz: Optional[float]) -> str:
+        """Wait up to ``AMP_BAND_TIMEOUT`` for the amp to be on the
+        radio's input and to report the radio's band, and remember both
+        for ``_guard_carrier``. Returns "" when it is (or there is nothing
+        to compare), else why not. Nothing has been keyed at this point."""
+        self._expect_band = self._expect_input = None
+        want = None
+        if self.band_check:
+            freq = freq_mhz
+            if freq is None:
+                freq = await self._wait_for_radio_freq(radio)
+            want = band_for_freq(freq) if freq is not None else None
+        state = self.serial.state
         loop = asyncio.get_event_loop()
         deadline = loop.time() + AMP_BAND_TIMEOUT
         while True:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError()
+            # Read every pass: the display can show the Flex on another
+            # input at any time.
+            flex_on = self._flex_input()
             fresh = self.serial.last_state_age <= AMP_STATE_FRESH
-            if fresh and self.serial.state.band == want:
+            input_ok = flex_on is None or state.input == flex_on
+            band_ok = want is None or state.band == want
+            nothing_to_compare = flex_on is None and want is None
+            if nothing_to_compare or (fresh and input_ok and band_ok):
                 self._expect_band = want
+                self._expect_input = state.input if fresh else None
                 return ""
             if loop.time() >= deadline:
                 break
             await asyncio.sleep(_POLL_INTERVAL)
         if not fresh:
-            return "no fresh status from the amp, so its band is unknown; nothing keyed"
-        return (f"amp is on {self.serial.state.band}, radio on {want} "
-                f"({freq:.4f} MHz); nothing keyed. Check the amp's CAT link "
-                "or power-cycle the amp (no CAT link: set "
+            return ("no fresh status from the amp, so its band and input "
+                    "are unknown; nothing keyed")
+        if not input_ok:
+            return (f"amp is on input {state.input}, the Flex is on input "
+                    f"{flex_on}; nothing keyed. Switch the amp to input "
+                    f"{flex_on}")
+        return (f"amp is on {state.band}, radio on {want} "
+                f"({freq:.4f} MHz); nothing keyed. Check the amp's input "
+                "and CAT link, or power-cycle the amp (no CAT link: set "
                 "sweep.band_check: false)")
 
     async def _wait_for_tune_active(self, expected: bool, timeout: float,
