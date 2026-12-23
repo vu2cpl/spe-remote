@@ -128,7 +128,7 @@ def build_pdf(output_path):
     story.append(Spacer(1, 40))
 
     info_data = [
-        ["Version", "3.3.0 (band plan for the sweep, chosen at install)"],
+        ["Version", "3.4.0 (checks every tune, and the amp's band and input)"],
         ["Platform", "Raspberry Pi / Linux / macOS"],
         ["Interface", "Web browser + MacExpert native"],
         ["Connection", "USB / RS-232 Serial"],
@@ -282,16 +282,13 @@ def build_pdf(output_path):
         "&nbsp;&nbsp;port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_...<br/>"
         "&nbsp;&nbsp;baudrate: 115200<br/>"
         "&nbsp;&nbsp;timeout: 1.0<br/>"
-        "<br/>"
         "server:<br/>"
         "&nbsp;&nbsp;port: 8888<br/>"
         '&nbsp;&nbsp;host: "0.0.0.0"<br/>'
-        "<br/>"
         "polling:<br/>"
         "&nbsp;&nbsp;tx_interval: 0.2<br/>"
         "&nbsp;&nbsp;idle_interval: 1.0<br/>"
         "&nbsp;&nbsp;heartbeat: 15<br/>"
-        "<br/>"
         "logging:<br/>"
         "&nbsp;&nbsp;level: INFO"
     ))
@@ -314,6 +311,7 @@ def build_pdf(output_path):
             ["tcp.max_clients", "4", "Pass-through connections allowed at once"],
             ["sweep.region", "none", "Band plan (tuning ranges): r1 / r2 / r3 / vu"],
             ["sweep.limits_khz", "(none)", "Per band [low, high] kHz; overrides the region"],
+            ["sweep.band_check", "true", "No tune on another band than the radio; false if no CAT"],
             ["logging.level", "INFO", "DEBUG / INFO / WARNING / ERROR"],
         ],
         [4*cm, 2.5*cm, 7.5*cm], font_size=8,

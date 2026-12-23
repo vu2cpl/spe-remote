@@ -98,6 +98,7 @@ SWEEP_STARTED, SWEEP_STEP, SWEEP_DONE). **New phases:**
 | `TUNE_FAILED` | One try failed; message says why. **Not terminal.** |
 | `TUNE_RETRY` | The same freq is tuned again; message is `attempt N of 3 (last: why)`. |
 | `SUBBAND_FAILED` | A sweep's sub-band failed every try; the sweep goes on. **Not terminal.** |
+| `OPER_WAIT` | OPERATE is owed, but the amp is still in TUNE; `OPER_RESTORED` follows when it leaves (up to half a minute). Can come after `ABORT`. **Not terminal.** |
 | `RADIO_CONFIG_UPDATED` | A `set_radio_config` was applied (radio switched). The message says "this session only, not saved" when the config write failed — see `persisted` above. |
 
 **Client handling:** treat `RADIO_*` like the old `FLEX_*` — they are *not*
