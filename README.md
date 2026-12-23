@@ -10,7 +10,7 @@ A modern Python 3 remote control server for **SPE Expert** HF amplifiers (1.3K-F
 - **Power On/Off** — remote power control via DTR line (on) and serial command 0x0A (off)
 - **Full SPE protocol** — all commands from the official Application Programmer's Guide Rev 1.1, plus undocumented RCU commands
 - **RCU (Remote Control Unit) mode** — live LCD display mirror streamed as binary frames; compatible with the MacExpert companion app
-- **Orchestrated TUNE + band sweep (multi-radio)** — drives a transmit rig to key a clean carrier while the SPE's ATU sweeps: a **FlexRadio 6000** over SmartSDR **or** an **Expert Electronics SunSDR / ExpertSDR3** over TCI. Runs the SM5TOG-style ATU tune flow (carrier on → watch RCU TUNE-LED bit → carrier off) and sweeps the SPE manual's full sub-band table on demand. The active rig is chosen by `radio.kind` and can be picked/configured live from the client. Triggerable from MacExpert's SWEEP panel, the bundled web dashboard's SWEEP button, the Node-RED `/ui` SPE panel, and the Vue `/shack` SPE card — all read the same `tune_event` broadcasts.
+- **Orchestrated TUNE + band sweep (multi-radio)** — drives a transmit rig to key a clean carrier while the SPE's ATU sweeps: a **FlexRadio 6000** over SmartSDR **or** an **Expert Electronics SunSDR / ExpertSDR3** over TCI. Runs the SM5TOG-style ATU tune flow (carrier on → watch RCU TUNE-LED bit → check the result → carrier off) and sweeps the SPE manual's full sub-band table on demand. The active rig is chosen by `radio.kind` and can be picked/configured live from the client. Triggerable from MacExpert's SWEEP panel, the bundled web dashboard's SWEEP button, the Node-RED `/ui` SPE panel, and the Vue `/shack` SPE card — all read the same `tune_event` broadcasts.
 - **Client-selected radio** — the operator picks Flex vs SunSDR and edits host/port/etc from the client (a `RADIO` settings panel in the bundled dashboard); the change applies live on the Pi and persists to `config.yaml`. No SSH, no restart.
 - **Flex auto-discovery** — leave `flex.host` empty in `config.yaml` and spe-remote listens for the SmartSDR UDP broadcast on port 4992; the radio's IP and model are picked up automatically. Static config still wins when set.
 - **Self-contained** — single process serves both WebSocket API and web UI (no Apache/Nginx needed)
@@ -318,8 +318,8 @@ spe-remote can drive a transmit rig to key a clean carrier while the SPE's ATU s
 |---|---|
 | `radio_connect` | Open the rig connection. Sent when a client opens its Sweep menu, so the radio is ready by the time the operator hits Start. Idempotent. (`flex_connect` is a back-compat alias.) |
 | `radio_disconnect` | Close the rig connection. Sent when a client closes its Sweep menu while idle. Ignored while a tune cycle is running. (`flex_disconnect` alias.) |
-| `tune_single` | Run one ATU tune cycle on the rig's current freq. Sends SPE TUNE keycode, waits for the front-panel TUNE LED to come on (RCU byte 4 bit 6), keys the rig's tune carrier, waits for the LED to go off (ATU done), cuts the carrier. No blind timing. |
-| `tune_band:<band>` | Sweep the SPE manual's recommended in-band sub-band centers. **The radio rules the band**: the rig's current freq is mapped to its ham band and that band is swept — the payload band (`160m`, `80m`, …, `6m`; also `auto` / `current` / empty) is overridden with a note if it disagrees, and only trusted when the rig's band can't be read. Auto-switches the amp to STBY, saves the operator's pre-sweep VFO freq + mode, hits each sub-band in turn, then restores the VFO and hands OPERATE back iff it was on at the start. |
+| `tune_single` | Run one ATU tune cycle on the rig's current freq. Sends SPE TUNE keycode, waits for the front-panel TUNE LED to come on (RCU byte 4 bit 6), keys the rig's tune carrier, waits up to 30 s for the amp to end the tune itself (LED off), checks the result, cuts the carrier. Tried up to 3 times; see [What counts as tuned](#what-counts-as-tuned). |
+| `tune_band:<band>` | Sweep the SPE manual's recommended in-band sub-band centers. **The radio rules the band**: the rig's current freq is mapped to its ham band and that band is swept — the payload band (`160m`, `80m`, …, `6m`; also `auto` / `current` / empty) is overridden with a note if it disagrees, and only trusted when the rig's band can't be read. Auto-switches the amp to STBY, saves the operator's pre-sweep VFO freq + mode, tunes each sub-band in turn (up to 3 tries each, and a sub-band that still fails doesn't stop the sweep), then restores the VFO and hands OPERATE back iff it was on at the start. |
 | `tune_stop` | Abort an in-progress single tune or sweep. The carrier-off command runs in a `finally` block — a stopped cycle always drops the carrier before exiting. |
 | `get_config` / `set_radio_config:<json>` | Read / live-change the active radio + its settings from the client. See [Client-driven radio config](#client-driven-radio-config). |
 
@@ -350,7 +350,8 @@ Phase progress streams back to every connected client as JSON broadcasts on the 
 {"tune_event": "STARTED",       "tune_message": "freq=14.025"}
 {"tune_event": "LED_ON",        "tune_message": ""}
 {"tune_event": "CARRIER_ON",    "tune_message": "Flex 10W"}
-{"tune_event": "LED_OFF",       "tune_message": "ATU done"}
+{"tune_event": "LED_OFF",       "tune_message": "amp ended the tune; checking result"}
+{"tune_event": "TUNE_CHECKED",  "tune_message": "ATU SWR 1.00 (antenna 1.42), 8 W, within 1.5"}
 {"tune_event": "CARRIER_OFF",   "tune_message": ""}
 {"tune_event": "SUCCESS",       "tune_message": "cycle complete"}
 ... (next sub-band)
@@ -358,6 +359,20 @@ Phase progress streams back to every connected client as JSON broadcasts on the 
 {"tune_event": "VFO_RESTORED",  "tune_message": "slice 0: 14.074000 MHz USB"}
 {"tune_event": "OPER_RESTORED", "tune_message": "amp restored STBY → OPERATE"}
 ```
+
+#### What counts as tuned
+
+The TUNE LED going off only says the amp has ended the tune, not that it found a match. So the carrier stays on a moment longer and spe-remote reads the amp's own status. A tune passes when:
+
+- the **ATU SWR** (what the amp sees after the match, not the antenna SWR) is **1.5 or lower**,
+- the amp reads power, and
+- it reports no error and no warning (`POWER SWITCH HELD BY REMOTE` is ignored; it says nothing about the tune).
+
+A tune that fails, or that the amp hasn't ended after 30 s, is tried again on the same frequency, **3 tries in all** (`TUNE_FAILED` with the reason, then `TUNE_RETRY`). Between tries spe-remote waits for the amp to leave TUNE mode by itself.
+
+In a sweep, a sub-band that fails all 3 tries is noted (`SUBBAND_FAILED`) and the sweep goes on. If every sub-band passed it ends in `SWEEP_DONE`; otherwise it ends in one `FAIL`, sent last, after the VFO and OPERATE are restored, with a summary, e.g. `40m sweep finished: 7/8 sub-bands tuned; failed: 7.1880 MHz (ATU didn't finish within 30 s)`.
+
+Some faults would fail every try, so they stop the tune or sweep at once: the amp left STBY, the radio link failed, the amp is still in TUNE mode 15 s after a failed try, or its display frames stopped for 3 s with the carrier on (the TUNE LED can't be seen then, so the carrier is cut). The limits are constants at the top of `spe/tune_orchestrator.py`.
 
 Four UIs render the same broadcast stream as a sweep panel:
 
@@ -813,7 +828,7 @@ Clients send bare command names as WebSocket text messages. The server dispatche
 |---|---|
 | `radio_connect` | Open the rig connection (on Sweep-menu open). Idempotent. (`flex_connect` alias.) |
 | `radio_disconnect` | Close it (on idle Sweep-menu close). Ignored mid-tune. (`flex_disconnect` alias.) |
-| `tune_single` | One ATU tune cycle at the rig's current freq |
+| `tune_single` | One ATU tune at the rig's current freq, result checked, up to 3 tries |
 | `tune_band:<band>` | Sweep the manual's sub-bands. The radio's current band rules — the payload band (e.g. `tune_band:20m`, or `auto`) is only trusted when the rig's band can't be read. Amp auto-STBY'd, OPERATE restored after |
 | `tune_stop` | Abort an in-progress tune/sweep (always drops the carrier) |
 | `get_config` | Reply with the current radio config (`config_event:"radio"`) |

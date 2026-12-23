@@ -21,6 +21,11 @@ Design notes:
   * No blind timing: the only timeouts are *safety* timeouts (refuse
     to wait forever if the LED never lights or the ATU never finishes).
     Steady-state progress is driven by the LED bit, not the clock.
+  * LED-off is not a pass: once the amp ends the tune, the result is
+    judged with the carrier still on, from the amp's own CSV status
+    (ATU SWR within TUNE_MAX_SWR, power present, no warning or error).
+    A failed tune is tried again, up to TUNE_ATTEMPTS times in all, and
+    a sweep goes on past a sub-band that still fails (2026-12-23).
   * Cleanup-first: the carrier-off command runs in a finally block so
     a crashed or cancelled orchestrator can't leave the rig in TX.
   * No interlock create dance: firmware 1.4.0.0 on the test rig
@@ -60,11 +65,50 @@ logger = logging.getLogger(__name__)
 # 2 s gives us four tick windows of slack, which is plenty.
 TUNE_ENTRY_TIMEOUT = 2.0
 
-# Max time we let the ATU sweep before declaring something's wrong
-# and aborting. The 1.5K-FA's ATU completes in 2-4 s typically; 10 s
-# is generous but still bounded so a hung amp doesn't strand the
-# carrier on the antenna.
-TUNE_SWEEP_TIMEOUT = 10.0
+# Max time we wait, carrier on, for the amp to end the tune itself
+# (TUNE LED off). Most tunes end in 1-2 s, but on 2026-12-23 the ATU was
+# still searching at 7.188 MHz when the old 10 s limit cut the carrier,
+# four times in a row; 30 s is Manoj's figure. It stays bounded so a hung
+# amp can't strand the carrier on the antenna. The real danger, losing
+# sight of the LED, has its own faster guard: RCU_STALE_TIMEOUT.
+TUNE_SWEEP_TIMEOUT = 30.0
+
+# Cut the carrier at once if no RCU display frame (the only source of the
+# TUNE LED bit) has arrived for this long while it is on. The RCU ticker
+# sends a frame every 0.5 s during a tune and about every 1.5 s at worst
+# in STANDBY, so 3 s is two missed frames plus margin.
+RCU_STALE_TIMEOUT = 3.0
+
+# Pass limit for the tune result: the amp's ATU SWR (CSV field 11, the
+# SWR the amp itself sees after the match), read with the carrier still
+# on once the LED has gone off. Manoj, 2026-12-23. Good tunes end at 1.00.
+TUNE_MAX_SWR = 1.5
+
+# After the LED goes off, keep the carrier on until a CSV status frame
+# taken at least this long after LED-off has arrived, so the reading is
+# the ATU's final match, not a frame from mid-search. TX polling is
+# 0.2 s, so 0.4 s is two frames.
+RESULT_SETTLE = 0.4
+# Give up waiting for that frame after this long (then the check fails
+# with "no fresh reading" rather than judging a stale one).
+RESULT_TIMEOUT = 1.5
+
+# Warnings that say nothing about the tune and must not fail it. The amp
+# reports "POWER SWITCH HELD BY REMOTE" when spe-remote holds DTR/RTS.
+RESULT_IGNORED_WARNINGS = frozenset({"POWER SWITCH HELD BY REMOTE"})
+
+# Tries per tune (a sweep sub-band, or tune_single) before it counts as
+# failed. Manoj, 2026-12-23: "repeat tuning max 3 times". Only tune
+# failures are retried (LED never lit, ATU never finished, result failed
+# the check); a fault that would fail every try (amp left STBY, radio
+# link error, display frames lost) is not.
+TUNE_ATTEMPTS = 3
+
+# After a failed try the amp may still be in TUNE mode with the carrier
+# gone: on 2026-12-23 it stayed in TUNE ~7 s, reported "TUNING WITH NO
+# POWER" and then turned the LED off itself. Wait this long for that
+# before the next try; if the LED is still on, the sweep stops.
+TUNE_EXIT_TIMEOUT = 15.0
 
 # How often we poll ``serial.last_tune_active`` during the wait
 # loops. RCU frames arrive at 0.5 s ticks; polling at 0.1 s means
@@ -110,7 +154,14 @@ PHASES = (
     "TUNE_SENT",       # SPE TUNE keycode written
     "LED_ON",          # SPE confirmed TUNE entry (byte 4 bit 6 CLEAR)
     "CARRIER_ON",      # radio tune carrier on; ATU should now sweep
-    "LED_OFF",         # SPE LED off — ATU done (or aborted internally)
+    "LED_OFF",         # SPE LED off — the amp ended the tune (not yet judged)
+    "TUNE_CHECKED",    # result passed: ATU SWR within TUNE_MAX_SWR, power
+                       # present, no warning/error (message has the values)
+    "TUNE_FAILED",     # one try failed (message: why). Not terminal.
+    "TUNE_RETRY",      # the same freq is tuned again (message:
+                       # "attempt N of M" + why the last failed)
+    "SUBBAND_FAILED",  # a sweep's sub-band failed every try; the sweep
+                       # goes on. Not terminal.
     "CARRIER_OFF",     # radio carrier stopped
     "VFO_RESTORED",    # operator's saved freq+mode written back — only
                        # emitted when the radio actually took it; a
@@ -125,7 +176,10 @@ PHASES = (
                        # the radio's band can't be read)
     "SWEEP_STARTED",   # band sweep accepted; first sub-band about to start
     "SWEEP_STEP",      # next sub-band's tune cycle is about to begin
-    "SWEEP_DONE",      # terminal: all sub-bands tuned cleanly
+    "SWEEP_DONE",      # terminal: all sub-bands tuned cleanly (a sweep in
+                       # which any sub-band failed ends in FAIL instead,
+                       # naming the failed ones; the sweep still visits
+                       # every sub-band)
     # Radio connection-lifecycle phases — emitted by RadioController on the
     # same channel as the connection is opened on Sweep-menu open / tune
     # start and closed when the cycle is over. Listed here so clients have
@@ -137,6 +191,10 @@ PHASES = (
     "RADIO_CONFIG_UPDATED",   # a client's set_radio_config was applied
                               # (emitted by the WS handler, not here)
 )
+
+
+class _FramesLost(Exception):
+    """The amp's RCU display frames stopped while the carrier was on."""
 
 
 StatusCallback = Callable[[str, str], None]
@@ -169,6 +227,17 @@ class TuneOrchestrator:
 
         self._running = False
         self._stop_requested = asyncio.Event()
+        # Why the last _run_one_cycle failed, and whether retrying (or
+        # going on to the next sub-band) is pointless because the fault
+        # would fail every try. Set by _cycle_fail.
+        self._fail_reason = ""
+        self._fail_fatal = False
+        # The run's closing FAIL message, if a tune failed. Held back and
+        # emitted once, last (_finish): clients take FAIL as the end of
+        # the run (they disable Stop), and the VFO_RESTORED /
+        # OPER_RESTORED lines would overwrite an earlier one on screen.
+        self._final_fail = ""
+        self._cleanup_problems: list = []
 
     async def _acquire_radio(self) -> Optional[RadioConnection]:
         """Open (or reuse) the radio connection for a tune cycle.
@@ -212,6 +281,8 @@ class TuneOrchestrator:
 
         self._running = True
         self._stop_requested.clear()
+        self._final_fail = ""
+        self._cleanup_problems = []
         was_operate = False
         try:
             radio = await self._acquire_radio()
@@ -229,7 +300,10 @@ class TuneOrchestrator:
                 if stby is None:
                     return False
                 was_operate = stby
-                return await self._run_one_cycle(radio, freq_mhz)
+                ok = await self._tune_with_retries(radio, freq_mhz)
+                if not ok and not self._stop_requested.is_set():
+                    self._final_fail = self._fail_reason
+                return ok
             finally:
                 if snap is not None:
                     await self._restore(radio, snap)
@@ -245,7 +319,7 @@ class TuneOrchestrator:
             # Disconnect once the cycle is over, per the on-demand
             # lifecycle — the radio is only held while actually tuning.
             await self._release_radio()
-            self._running = False
+            self._finish()
 
     async def tune_band(self, band: str = "") -> bool:
         """Sweep the SPE manual's recommended sub-band central frequencies
@@ -261,9 +335,16 @@ class TuneOrchestrator:
         was in OPERATE at the start. Antenna selection stays with the
         operator — spe-remote never touches it.
 
-        Returns True on SUCCESS (every sub-band cycle succeeded). False
-        if any sub-band failed or the sweep was stopped — the per-cycle
-        failure phase tells the client which sub-band gave up.
+        Each sub-band is tried up to ``TUNE_ATTEMPTS`` times. A sub-band
+        that still fails is noted and the sweep goes on to the next one
+        (Manoj, 2026-12-23). The sweep stops early only on stop() or on a
+        fault that would fail every sub-band (amp left STBY, radio link
+        error, carrier-off failed, display frames lost, amp stuck in
+        TUNE).
+
+        Returns True on SWEEP_DONE (every sub-band passed). False if any
+        sub-band failed (the sweep then ends in FAIL naming them) or the
+        sweep was stopped.
         """
         if self._running:
             self._status("FAIL", "Tune already in progress")
@@ -271,6 +352,8 @@ class TuneOrchestrator:
 
         self._running = True
         self._stop_requested.clear()
+        self._final_fail = ""
+        self._cleanup_problems = []
         radio = None
         snap = None
         was_operate = False
@@ -328,6 +411,7 @@ class TuneOrchestrator:
             )
 
             completed = 0
+            failed = []     # (freq_mhz, reason) per sub-band that failed
             for i, center_khz in enumerate(centers_khz, start=1):
                 if self._stop_requested.is_set():
                     self._status("ABORT",
@@ -338,22 +422,39 @@ class TuneOrchestrator:
                 self._status("SWEEP_STEP",
                              f"{i}/{total}: {freq_mhz:.4f} MHz")
 
-                ok = await self._run_one_cycle(radio, freq_mhz)
-                if not ok:
-                    # _run_one_cycle has already emitted FAIL with the
-                    # specific reason — surface a sweep-level summary
-                    # so clients can latch on it.
-                    self._status("FAIL",
-                                 f"sub-band {i}/{total} failed at "
-                                 f"{freq_mhz:.4f} MHz; sweep aborted")
+                ok = await self._tune_with_retries(radio, freq_mhz)
+                if ok:
+                    completed += 1
+                elif self._stop_requested.is_set():
+                    self._status("ABORT",
+                                 f"stopped at sub-band {i}/{total}")
                     return False
+                elif self._fail_fatal:
+                    # Every further sub-band would fail the same way.
+                    self._final_fail = (
+                        f"sub-band {i}/{total} at {freq_mhz:.4f} "
+                        f"MHz: {self._fail_reason}; sweep stopped "
+                        f"({completed}/{total} tuned)")
+                    return False
+                else:
+                    failed.append((freq_mhz, self._fail_reason))
+                    self._status("SUBBAND_FAILED",
+                                 f"{i}/{total}: {freq_mhz:.4f} MHz after "
+                                 f"{TUNE_ATTEMPTS} tries: "
+                                 f"{self._fail_reason}")
 
-                completed += 1
                 # Brief pause between cycles — SM5TOG's PAUSE_STEP.
                 # Long enough for ATU relays to settle and serial
                 # buffer to drain before the next freq command.
-                await asyncio.sleep(1.0)
+                if i < total:
+                    await asyncio.sleep(1.0)
 
+            if failed:
+                which = "; ".join(f"{f:.4f} MHz ({why})" for f, why in failed)
+                self._final_fail = (
+                    f"{band} sweep finished: {completed}/{total} "
+                    f"sub-bands tuned; failed: {which}")
+                return False
             self._status("SWEEP_DONE",
                          f"{completed}/{total} sub-bands tuned on {band}")
             return True
@@ -377,13 +478,84 @@ class TuneOrchestrator:
                 await self._restore_operate()
             # Disconnect now the sweep is over (on-demand lifecycle).
             await self._release_radio()
-            self._running = False
+            self._finish()
+
+    async def _tune_with_retries(self, radio: RadioConnection,
+                                 freq_mhz: Optional[float]) -> bool:
+        """Run up to ``TUNE_ATTEMPTS`` tune cycles on one freq; True as
+        soon as one passes. Between tries, wait for the amp to leave TUNE
+        mode by itself. A fatal failure, a stop(), or an amp stuck in
+        TUNE ends the tries at once. On False, ``_fail_reason`` and
+        ``_fail_fatal`` say why."""
+        for attempt in range(1, TUNE_ATTEMPTS + 1):
+            if attempt > 1:
+                self._status("TUNE_RETRY",
+                             f"attempt {attempt} of {TUNE_ATTEMPTS} "
+                             f"(last: {self._fail_reason})")
+            ok = await self._run_one_cycle(radio, freq_mhz)
+            # Fatal first: a carrier that wouldn't switch off after a good
+            # tune must stop the run, not count as a pass.
+            if self._fail_fatal:
+                return False
+            if ok:
+                return True
+            if self._stop_requested.is_set():
+                return False
+            if not await self._wait_tune_exit():
+                return False
+            if attempt < TUNE_ATTEMPTS:
+                await asyncio.sleep(1.0)
+                if self._stop_requested.is_set():
+                    # Checked here because the next cycle would press TUNE
+                    # on the amp before its first look at the stop flag.
+                    self._status("ABORT", "stopped between tries")
+                    return False
+        return False
+
+    async def _wait_tune_exit(self) -> bool:
+        """After a failed try, wait for the amp to leave TUNE mode (LED
+        off) by itself. False if stop() came, or (fatal) if the LED is
+        still on after ``TUNE_EXIT_TIMEOUT``: the next preflight would
+        refuse anyway. The carrier is already off here, so the timeout is
+        enough; no display-frame guard."""
+        try:
+            off = await self._wait_for_tune_active(False, TUNE_EXIT_TIMEOUT)
+        except asyncio.CancelledError:
+            self._status("ABORT", "stopped between tries")
+            return False
+        if not off:
+            return self._cycle_fail(
+                f"{self._fail_reason}; amp still in TUNE mode "
+                f"{TUNE_EXIT_TIMEOUT:.0f} s later", fatal=True)
+        return True
+
+    def _cycle_fail(self, reason: str, fatal: bool = False) -> bool:
+        """Emit TUNE_FAILED for this try and remember why. ``fatal`` marks
+        a fault that would fail every retry and every further sub-band.
+        The run's one terminal FAIL comes from ``_finish``.
+        Returns False so callers can ``return self._cycle_fail(...)``."""
+        self._fail_reason = reason
+        self._fail_fatal = fatal
+        self._status("TUNE_FAILED", reason)
+        return False
+
+    def _finish(self) -> None:
+        """End of a run, after everything is restored: release _running
+        and, if a tune failed, emit the closing FAIL."""
+        self._running = False
+        if self._final_fail:
+            self._status("FAIL", "; ".join([self._final_fail,
+                                            *self._cleanup_problems]))
 
     async def _run_one_cycle(self, radio: RadioConnection,
                              freq_mhz: Optional[float]) -> bool:
-        """Single ATU tune cycle. Used by both tune_single (one call)
-        and tune_band (called N times in a loop). Caller is responsible
-        for setting / clearing self._running around this method.
+        """Single ATU tune cycle. Used by both tune_single and tune_band,
+        through ``_tune_with_retries``. Caller is responsible for setting
+        / clearing self._running around this method.
+
+        Waits for the amp to end the tune itself (TUNE LED off), then
+        judges the result with the carrier still on (``_check_result``):
+        LED-off alone is not a pass.
 
         Drives the active radio through the generic RadioConnection
         interface, so the same sequence works for a Flex (SmartSDR) or a
@@ -393,6 +565,8 @@ class TuneOrchestrator:
         power = self.radio_controller.tune_power_watts
         carrier_on = False
         success = False
+        self._fail_reason = ""
+        self._fail_fatal = False
 
         try:
             # ----- Preflight ----------------------------------------
@@ -400,17 +574,17 @@ class TuneOrchestrator:
                          f"freq={freq_mhz}" if freq_mhz else "(current freq)")
 
             if self.serial.state.op_status != "Stby":
-                self._status("FAIL", "SPE must be in STBY to tune (currently "
-                             f"{self.serial.state.op_status!r})")
-                return False
+                return self._cycle_fail(
+                    "SPE must be in STBY to tune (currently "
+                    f"{self.serial.state.op_status!r})", fatal=True)
 
             if self.serial.last_tune_active:
                 # Someone else already pressed TUNE on the front panel
                 # — refuse to overlap. The cycle would still likely
                 # work but the abort semantics get confusing.
-                self._status("FAIL", "SPE TUNE LED already on; refusing to "
-                             "stack a second cycle on top")
-                return False
+                return self._cycle_fail(
+                    "SPE TUNE LED already on; refusing to stack a second "
+                    "cycle on top", fatal=True)
 
             self._status("PREFLIGHT_OK")
 
@@ -429,8 +603,7 @@ class TuneOrchestrator:
                 # unknown, so nothing to restore).
                 await radio.set_tune_power(power)
             except Exception as e:
-                self._status("FAIL", f"radio setup: {e}")
-                return False
+                return self._cycle_fail(f"radio setup: {e}", fatal=True)
 
             # ----- Send TUNE keycode, wait for LED ------------------
             self.serial.send_command("tune")
@@ -438,29 +611,36 @@ class TuneOrchestrator:
                          "for SPE TUNE LED")
 
             if not await self._wait_for_tune_active(True, TUNE_ENTRY_TIMEOUT):
-                self._status("FAIL", "SPE didn't enter TUNE mode within "
-                             f"{TUNE_ENTRY_TIMEOUT}s")
-                return False
+                return self._cycle_fail("SPE didn't enter TUNE mode within "
+                                        f"{TUNE_ENTRY_TIMEOUT}s")
 
             self._status("LED_ON")
 
-            # ----- Carrier on, wait for ATU done --------------------
+            # ----- Carrier on, wait for the amp to end the tune -----
             try:
                 await radio.tune_carrier(on=True)
             except Exception as e:
-                self._status("FAIL", f"tune_carrier(on): {e}")
-                return False
+                return self._cycle_fail(f"tune_carrier(on): {e}", fatal=True)
             carrier_on = True
             self._status("CARRIER_ON",
                          f"{self.radio_controller.kind} carrier"
                          + (f" {power}W" if power else ""))
 
-            if not await self._wait_for_tune_active(False, TUNE_SWEEP_TIMEOUT):
-                self._status("FAIL", "ATU didn't complete within "
-                             f"{TUNE_SWEEP_TIMEOUT}s — aborting")
-                return False
+            try:
+                ended = await self._wait_for_tune_active(
+                    False, TUNE_SWEEP_TIMEOUT, watch_frames=True)
+            except _FramesLost as e:
+                return self._cycle_fail(f"{e}; carrier cut", fatal=True)
+            if not ended:
+                return self._cycle_fail(
+                    f"ATU didn't finish within {TUNE_SWEEP_TIMEOUT:.0f} s")
 
-            self._status("LED_OFF", "ATU done")
+            self._status("LED_OFF", "amp ended the tune; checking result")
+
+            # ----- Judge the result, carrier still on ---------------
+            verdict = await self._check_result()
+            if verdict is not None:
+                return self._cycle_fail(verdict)
 
             success = True
             return True
@@ -470,8 +650,7 @@ class TuneOrchestrator:
             return False
         except Exception as e:
             logger.exception("Tune orchestrator crashed")
-            self._status("FAIL", f"internal error: {e}")
-            return False
+            return self._cycle_fail(f"internal error: {e}", fatal=True)
         finally:
             # Carrier off MUST run regardless of how we got here —
             # the carrier is the only thing that can hurt antennas /
@@ -484,10 +663,64 @@ class TuneOrchestrator:
                     self._status("CARRIER_OFF")
                 except Exception:
                     logger.exception("Failed to stop carrier in cleanup")
-                    self._status("FAIL", "carrier-off failed in cleanup")
+                    success = False
+                    self._cycle_fail("carrier-off failed in cleanup",
+                                     fatal=True)
 
-            self._status("SUCCESS" if success else "FAIL",
-                         "cycle complete" if success else "see prior status")
+            if success:
+                self._status("SUCCESS", "cycle complete")
+
+    async def _check_result(self) -> Optional[str]:
+        """Judge a tune the amp has just ended, carrier still on. Waits
+        for a CSV status frame taken at least ``RESULT_SETTLE`` after
+        LED-off (up to ``RESULT_TIMEOUT``), then checks it. Returns None
+        on a pass (and emits TUNE_CHECKED), else the reason it failed.
+
+        Pass = the amp reads power, reports no error and no warning
+        (bar ``RESULT_IGNORED_WARNINGS``), and its ATU SWR is at most
+        ``TUNE_MAX_SWR``."""
+        loop = asyncio.get_event_loop()
+        led_off_at = loop.time()
+        deadline = led_off_at + RESULT_TIMEOUT
+        fresh = False
+        while loop.time() < deadline:
+            if self._stop_requested.is_set():
+                raise asyncio.CancelledError()
+            # Time the latest CSV frame arrived, on the same clock.
+            frame_at = loop.time() - self.serial.last_state_age
+            if frame_at >= led_off_at + RESULT_SETTLE:
+                fresh = True
+                break
+            await asyncio.sleep(_POLL_INTERVAL)
+        if not fresh:
+            return (f"no fresh status reading within {RESULT_TIMEOUT} s "
+                    "of the tune ending")
+
+        st = self.serial.state
+        if st.error:
+            return f"amp error: {st.error}"
+        if st.warnings and st.warnings not in RESULT_IGNORED_WARNINGS:
+            return f"amp warning: {st.warnings}"
+        try:
+            watts = float(st.p_out)
+        except (TypeError, ValueError):
+            watts = 0.0
+        if watts <= 0:
+            return "amp reads no power at the end of the tune"
+        try:
+            swr = float(st.swr)
+        except (TypeError, ValueError):
+            return f"unreadable ATU SWR {st.swr!r}"
+        ant = (st.aswr or "").strip()
+        detail = (f"ATU SWR {swr:.2f}"
+                  + (f" (antenna {ant})" if ant else "")
+                  + f", {watts:.0f} W")
+        if swr <= 0:
+            return f"{detail}: no SWR reading"
+        if swr > TUNE_MAX_SWR:
+            return f"{detail}: over the {TUNE_MAX_SWR} limit"
+        self._status("TUNE_CHECKED", f"{detail}, within {TUNE_MAX_SWR}")
+        return None
 
     def _snapshot(self, radio: RadioConnection) -> Optional[dict]:
         """Capture the operator's current freq+mode via the radio backend
@@ -518,6 +751,7 @@ class TuneOrchestrator:
                          f"{snap.get('freq')} {snap.get('mode')}")
         except Exception as e:
             logger.exception("Failed to restore radio freq+mode")
+            self._cleanup_problems.append(f"VFO restore: {e}")
             self._status("FAIL", f"VFO restore: {e}")
 
     async def _resolve_sweep_band(self, radio: RadioConnection,
@@ -679,12 +913,14 @@ class TuneOrchestrator:
                 self._status("OPER_RESTORED",
                              "amp restored STBY → OPERATE")
             else:
-                self._status("FAIL",
-                             "couldn't restore OPERATE — amp still "
-                             f"{self.serial.state.op_status!r} after "
-                             f"{OPER_SWITCH_TIMEOUT}s; check the front panel")
+                problem = ("couldn't restore OPERATE — amp still "
+                           f"{self.serial.state.op_status!r} after "
+                           f"{OPER_SWITCH_TIMEOUT}s; check the front panel")
+                self._cleanup_problems.append(problem)
+                self._status("FAIL", problem)
         except Exception as e:
             logger.exception("Failed to restore OPERATE")
+            self._cleanup_problems.append(f"OPERATE restore: {e}")
             self._status("FAIL", f"OPERATE restore: {e}")
 
     async def _wait_for_op_status(self, expected: str, timeout: float,
@@ -705,15 +941,28 @@ class TuneOrchestrator:
             await asyncio.sleep(_POLL_INTERVAL)
         return False
 
-    async def _wait_for_tune_active(self, expected: bool, timeout: float) -> bool:
+    async def _wait_for_tune_active(self, expected: bool, timeout: float,
+                                    watch_frames: bool = False) -> bool:
         """Poll ``serial.last_tune_active`` until it equals ``expected``
         or ``timeout`` elapses. Returns True on match. Raises
-        asyncio.CancelledError if stop() was requested."""
+        asyncio.CancelledError if stop() was requested.
+
+        With ``watch_frames`` (used while the carrier is on), raises
+        ``_FramesLost`` as soon as no RCU display frame has arrived for
+        ``RCU_STALE_TIMEOUT``: the LED bit is then frozen, so waiting
+        out the full timeout would only leave the carrier on blind."""
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout
         while loop.time() < deadline:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError()
+            if watch_frames:
+                age = self.serial.last_rcu_age
+                if age > RCU_STALE_TIMEOUT:
+                    raise _FramesLost(
+                        "no display frame from the amp for "
+                        + ("ever" if age == float("inf") else f"{age:.1f} s")
+                        + ", so the TUNE LED can't be seen")
             if self.serial.last_tune_active == expected:
                 return True
             await asyncio.sleep(_POLL_INTERVAL)

@@ -43,6 +43,13 @@ class FakeState:
     def __init__(self, op_status="Stby", band="20m"):
         self.op_status = op_status
         self.band = band
+        # What the amp's CSV status says once a tune ends (see
+        # FakeRadio's outcomes, which set these).
+        self.swr = " 0.00"
+        self.aswr = " 0.00"
+        self.p_out = "0000"
+        self.warnings = ""
+        self.error = ""
 
 
 class FakeSerial:
@@ -54,6 +61,11 @@ class FakeSerial:
         self.last_tune_active = False
         self.oper_works = oper_works
         self.commands = []
+        # Frame ages as SerialHandler reports them: 0 = a frame just
+        # arrived, so every read sees a fresh CSV and RCU frame unless a
+        # test (or the "stale" outcome) says otherwise.
+        self.last_rcu_age = 0.0
+        self.last_state_age = 0.0
 
     def send_command(self, command):
         self.commands.append(command)
@@ -75,10 +87,24 @@ class FakeRadio:
         self._serial = serial
         self.state = {0: {"freq": freq_mhz, "mode": mode}}
         self.calls = []
+        # Per-freq list of outcomes, one per try (popped in order); a
+        # freq with none left tunes "ok". Outcomes:
+        #   "ok"          LED off 0.1 s after carrier, ATU SWR 1.00
+        #   ("swr", v)    LED off, ATU SWR v
+        #   ("warn", w)   LED off, amp warning w (SWR 1.00)
+        #   "nopower"     LED off, amp reads 0 W
+        #   "hang"        ATU never finishes; the amp gives up (LED off)
+        #                 0.1 s after the carrier is cut
+        #   "stuck"       like hang, but the LED stays on after too
+        #   "stale"       RCU frames stop while the carrier is on
+        self.plan = {}
+        self._after_off = None
+        self._cur_freq = None
 
     async def set_frequency(self, channel, freq_mhz):
         self.calls.append(("freq", channel, freq_mhz))
         self.state.setdefault(channel, {})["freq"] = f"{freq_mhz:.6f}"
+        self._cur_freq = round(freq_mhz, 4)
 
     async def set_mode(self, channel, mode):
         self.calls.append(("mode", channel, mode))
@@ -86,12 +112,41 @@ class FakeRadio:
     async def set_tune_power(self, watts):
         self.calls.append(("tunepower", watts))
 
+    def _next_outcome(self):
+        todo = self.plan.get(self._cur_freq) or self.plan.get(None) or []
+        return todo.pop(0) if todo else "ok"
+
     async def tune_carrier(self, on):
         self.calls.append(("carrier", on))
-        if on:
-            # ATU finishes: LED goes off shortly after carrier appears
-            asyncio.get_event_loop().call_later(
-                0.1, setattr, self._serial, "last_tune_active", False)
+        loop = asyncio.get_event_loop()
+        st = self._serial.state
+        if not on:
+            st.p_out = "0000"
+            if self._after_off == "led_off":
+                loop.call_later(0.1, setattr, self._serial,
+                                "last_tune_active", False)
+            self._after_off = None
+            return
+        out = self._next_outcome()
+        kind, arg = (out, None) if isinstance(out, str) else out
+        st.p_out, st.swr, st.aswr = "0008", " 1.00", " 1.20"
+        st.warnings = st.error = ""
+        if kind == "swr":
+            st.swr = arg
+        elif kind == "warn":
+            st.warnings = arg
+        elif kind == "nopower":
+            st.p_out = "0000"
+        if kind in ("hang", "stale"):
+            st.swr = " 1.10"
+            self._after_off = "led_off"
+            if kind == "stale":
+                self._serial.last_rcu_age = 99.0
+            return
+        if kind == "stuck":
+            return
+        # The amp ends the tune: LED goes off shortly after the carrier.
+        loop.call_later(0.1, setattr, self._serial, "last_tune_active", False)
 
     def snapshot(self, channel):
         st = self.state.get(channel)
@@ -403,6 +458,224 @@ async def t17_limit_leaves_nothing():
           and "oper" not in serial.commands, str(serial.commands))
 
 
+def msgs(phases, phase):
+    return [m for p, m in phases if p == phase]
+
+
+async def t18_result_checked_on_pass():
+    """A good tune is judged before the carrier drops: TUNE_CHECKED with
+    the ATU SWR, then CARRIER_OFF, then SUCCESS."""
+    orch, serial, radio, phases = make()
+    ok = await orch.tune_single()
+    ns = names(phases)
+    check("t18 single passes", ok, str(phases))
+    check("t18 TUNE_CHECKED names ATU SWR and antenna",
+          any("ATU SWR 1.00 (antenna 1.20)" in m
+              for m in msgs(phases, "TUNE_CHECKED")), str(phases))
+    check("t18 checked before carrier off",
+          ns.index("TUNE_CHECKED") < ns.index("CARRIER_OFF"), str(ns))
+    check("t18 one try", serial.commands.count("tune") == 1,
+          str(serial.commands))
+
+
+async def t19_high_swr_three_tries_then_fail():
+    """ATU SWR over 1.5 every time: 3 tries, then FAIL with the reading."""
+    orch, serial, radio, phases = make()
+    radio.plan[None] = [("swr", " 1.80")] * 3
+    ok = await orch.tune_single()
+    check("t19 fails", not ok, str(phases))
+    check("t19 three tries", serial.commands.count("tune") == 3,
+          str(serial.commands))
+    check("t19 two TUNE_RETRY",
+          msgs(phases, "TUNE_RETRY")[:1] == [
+              "attempt 2 of 3 (last: ATU SWR 1.80 (antenna 1.20), 8 W: "
+              "over the 1.5 limit)"]
+          and len(msgs(phases, "TUNE_RETRY")) == 2, str(phases))
+    check("t19 no TUNE_CHECKED", "TUNE_CHECKED" not in names(phases))
+    check("t19 carrier off after every try",
+          radio.calls.count(("carrier", False)) == 3, str(radio.calls))
+
+
+async def t20_retry_then_pass():
+    """High SWR once, then a good tune: passes on the second try."""
+    orch, serial, radio, phases = make()
+    radio.plan[None] = [("swr", " 2.40")]
+    ok = await orch.tune_single()
+    check("t20 passes on retry", ok, str(phases))
+    check("t20 two tries", serial.commands.count("tune") == 2,
+          str(serial.commands))
+    check("t20 one TUNE_RETRY", len(msgs(phases, "TUNE_RETRY")) == 1)
+
+
+async def t21_warning_fails_ignored_one_passes():
+    orch, serial, radio, phases = make()
+    radio.plan[None] = [("warn", "SWR ANTENNA")] * 3
+    ok = await orch.tune_single()
+    check("t21 SWR ANTENNA warning fails", not ok and any(
+        "amp warning: SWR ANTENNA" in m for m in msgs(phases, "FAIL")),
+        str(phases))
+    orch, serial, radio, phases = make()
+    radio.plan[None] = [("warn", "POWER SWITCH HELD BY REMOTE")]
+    ok = await orch.tune_single()
+    check("t21 remote-power warning ignored", ok, str(phases))
+
+
+async def t22_no_power_fails():
+    orch, serial, radio, phases = make()
+    radio.plan[None] = ["nopower"] * 3
+    ok = await orch.tune_single()
+    check("t22 0 W fails", not ok and any(
+        "no power" in m for m in msgs(phases, "FAIL")), str(phases))
+
+
+async def t23_slow_atu_then_pass():
+    """ATU still searching at the limit: carrier cut, amp leaves TUNE by
+    itself, the retry passes."""
+    orch, serial, radio, phases = make()
+    radio.plan[None] = ["hang"]
+    ok = await orch.tune_single()
+    check("t23 passes on retry", ok, str(phases))
+    check("t23 first try says didn't finish",
+          any("didn't finish within" in m
+              for m in msgs(phases, "TUNE_FAILED")), str(phases))
+    check("t23 no FAIL, so clients keep Stop enabled",
+          "FAIL" not in names(phases), str(phases))
+    check("t23 two tries", serial.commands.count("tune") == 2,
+          str(serial.commands))
+
+
+async def t24_sweep_continues_past_failed_subbands():
+    """40m: 7.013 fails the SWR check 3 times, 7.188 never finishes 3
+    times. Every sub-band is still visited; the sweep ends in FAIL
+    naming both, and the VFO is restored."""
+    orch, serial, radio, phases = make(band="40m", freq="7.074000",
+                                       sweep_limits=VU_LIMITS)
+    radio.plan[7.013] = [("swr", " 1.90")] * 3
+    radio.plan[7.188] = ["hang"] * 3
+    ok = await orch.tune_band("40m")
+    fs = swept(phases)
+    fails = msgs(phases, "FAIL")
+    check("t24 returns False", not ok)
+    check("t24 all 8 visited", len(fs) == 8, str(fs))
+    check("t24 tune sent 6 + 3 + 3 times",
+          serial.commands.count("tune") == 12, str(serial.commands))
+    sub_fails = msgs(phases, "SUBBAND_FAILED")
+    check("t24 SUBBAND_FAILED for 1/8 and 8/8",
+          [m[:30] for m in sub_fails] == ["1/8: 7.0130 MHz after 3 tries:",
+                                          "8/8: 7.1880 MHz after 3 tries:"],
+          str(sub_fails))
+    check("t24 one FAIL only, and it is the last phase",
+          len(fails) == 1 and phases[-1][0] == "FAIL", str(names(phases)))
+    check("t24 summary names both and 6/8",
+          any(m.startswith("40m sweep finished: 6/8 sub-bands tuned; "
+                           "failed: 7.0130 MHz (") and "7.1880 MHz (ATU "
+              "didn't finish" in m for m in fails), str(fails))
+    check("t24 no SWEEP_DONE", "SWEEP_DONE" not in names(phases))
+    check("t24 VFO restored", "VFO_RESTORED" in names(phases))
+    check("t24 radio left on the operator's freq",
+          radio.state[0]["freq"] == "7.074000", str(radio.state))
+
+
+async def t25_frames_lost_cuts_carrier_and_stops():
+    """RCU frames stop while the carrier is on: carrier cut at once, no
+    retry, the sweep stops."""
+    orch, serial, radio, phases = make(band="40m", freq="7.074000",
+                                       sweep_limits=VU_LIMITS)
+    radio.plan[7.013] = ["stale"]
+    ok = await orch.tune_band("40m")
+    fails = msgs(phases, "FAIL")
+    check("t25 returns False", not ok)
+    check("t25 FAIL says no display frame",
+          any("no display frame from the amp" in m and "carrier cut" in m
+              for m in fails), str(fails))
+    check("t25 one try only", serial.commands.count("tune") == 1,
+          str(serial.commands))
+    check("t25 carrier off ran", ("carrier", False) in radio.calls)
+    check("t25 sweep stopped",
+          any("sweep stopped (0/8 tuned)" in m for m in fails), str(fails))
+    check("t25 VFO restored", "VFO_RESTORED" in names(phases))
+
+
+async def t26_amp_stuck_in_tune_stops_sweep():
+    """The amp never leaves TUNE after a failed try: no retry (the
+    preflight would refuse), the sweep stops."""
+    orch, serial, radio, phases = make(band="40m", freq="7.074000",
+                                       sweep_limits=VU_LIMITS)
+    radio.plan[7.013] = ["stuck"]
+    ok = await orch.tune_band("40m")
+    fails = msgs(phases, "FAIL")
+    check("t26 returns False", not ok)
+    check("t26 one try only", serial.commands.count("tune") == 1,
+          str(serial.commands))
+    check("t26 FAIL says still in TUNE mode",
+          any("still in TUNE mode" in m and "sweep stopped" in m
+              for m in fails), str(fails))
+
+
+async def t27_stop_between_tries_sends_no_more_tune():
+    """stop() after a failed try, before the next: ABORT, no further TUNE
+    key, OPERATE and VFO handed back."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    radio.plan[None] = ["hang"] * 3
+    task = asyncio.ensure_future(orch.tune_single())
+    while "CARRIER_OFF" not in names(phases):
+        await asyncio.sleep(0.01)
+    orch.stop()
+    ok = await task
+    ns = names(phases)
+    check("t27 returns False", not ok)
+    check("t27 ABORT emitted", "ABORT" in ns, str(ns))
+    check("t27 one TUNE key only", serial.commands.count("tune") == 1,
+          str(serial.commands))
+    check("t27 OPERATE and VFO restored",
+          "OPER_RESTORED" in ns and "VFO_RESTORED" in ns, str(ns))
+
+
+async def t28_carrier_off_failure_stops_the_sweep():
+    """The tune passes but the carrier won't switch off: the sweep must
+    stop there, not key the next sub-band."""
+    orch, serial, radio, phases = make(band="40m", freq="7.074000",
+                                       sweep_limits=VU_LIMITS)
+    real = radio.tune_carrier
+
+    async def no_off(on):
+        if not on:
+            raise ConnectionError("link dropped")
+        await real(on)
+    radio.tune_carrier = no_off
+    ok = await orch.tune_band("40m")
+    check("t28 returns False", not ok, str(phases))
+    check("t28 one sub-band only", len(swept(phases)) == 1, str(phases))
+    check("t28 closing FAIL names the carrier",
+          phases[-1][0] == "FAIL" and "carrier-off failed" in phases[-1][1],
+          str(phases[-1]))
+    check("t28 no SUCCESS", "SUCCESS" not in names(phases))
+
+
+async def t29_restore_problem_kept_in_closing_fail():
+    """A failed tune plus a failed OPERATE restore: the closing FAIL,
+    the line left on screen, says both."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    radio.plan[None] = ["nopower"] * 3
+    real = serial.send_command
+
+    def send(cmd):
+        # STBY works, going back to OPERATE doesn't.
+        if cmd == "oper" and serial.state.op_status == "Stby":
+            serial.commands.append(cmd)
+            return
+        real(cmd)
+    serial.send_command = send
+    to.OPER_SWITCH_TIMEOUT, keep = 0.3, to.OPER_SWITCH_TIMEOUT
+    try:
+        ok = await orch.tune_single()
+    finally:
+        to.OPER_SWITCH_TIMEOUT = keep
+    p, m = phases[-1]
+    check("t29 closing FAIL says both", not ok and p == "FAIL"
+          and "no power" in m and "couldn't restore OPERATE" in m, str(m))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
@@ -411,7 +684,16 @@ async def main():
               t10_radio_unreachable, t11_digu_tunes_in_cw,
               t12_cw_mode_untouched, t13_restore_failure_is_not_vfo_restored,
               t14_80m_sweep_limit, t15_40m_sweep_limit,
-              t16_unlimited_band_unchanged, t17_limit_leaves_nothing):
+              t16_unlimited_band_unchanged, t17_limit_leaves_nothing,
+              t18_result_checked_on_pass, t19_high_swr_three_tries_then_fail,
+              t20_retry_then_pass, t21_warning_fails_ignored_one_passes,
+              t22_no_power_fails, t23_slow_atu_then_pass,
+              t24_sweep_continues_past_failed_subbands,
+              t25_frames_lost_cuts_carrier_and_stops,
+              t26_amp_stuck_in_tune_stops_sweep,
+              t27_stop_between_tries_sends_no_more_tune,
+              t28_carrier_off_failure_stops_the_sweep,
+              t29_restore_problem_kept_in_closing_fail):
         await t()
     print()
     if FAILURES:
@@ -428,4 +710,9 @@ if __name__ == "__main__":
     async def fast_sleep(t):
         await orig_sleep(min(t, 0.05))
     to.asyncio.sleep = fast_sleep
+    # Shrink the waits too (they run on the loop clock, not sleep).
+    to.TUNE_SWEEP_TIMEOUT = 0.4
+    to.TUNE_EXIT_TIMEOUT = 0.4
+    to.RESULT_SETTLE = 0.02
+    to.RESULT_TIMEOUT = 0.3
     asyncio.run(main())

@@ -94,6 +94,10 @@ SWEEP_STARTED, SWEEP_STEP, SWEEP_DONE). **New phases:**
 | `RADIO_CONNECTED` | Connected; message carries kind + host + version. |
 | `RADIO_DISCONNECTED` | Connection closed (housekeeping after a cycle). |
 | `RADIO_ERROR` | Connect/config failed; message says why (e.g. radio off). |
+| `TUNE_CHECKED` | The tune's result passed (ATU SWR ≤ 1.5, power, no warning or error); message has the values. |
+| `TUNE_FAILED` | One try failed; message says why. **Not terminal.** |
+| `TUNE_RETRY` | The same freq is tuned again; message is `attempt N of 3 (last: why)`. |
+| `SUBBAND_FAILED` | A sweep's sub-band failed every try; the sweep goes on. **Not terminal.** |
 | `RADIO_CONFIG_UPDATED` | A `set_radio_config` was applied (radio switched). The message says "this session only, not saved" when the config write failed — see `persisted` above. |
 
 **Client handling:** treat `RADIO_*` like the old `FLEX_*` — they are *not*
@@ -102,6 +106,8 @@ user; ignore `RADIO_DISCONNECTED` / `RADIO_CONFIG_UPDATED` in the sweep status
 (handle `RADIO_CONFIG_UPDATED`'s effect via the `config_event` message instead).
 The phase string is open-ended — latch on the well-known terminals
 (SUCCESS / FAIL / ABORT / SWEEP_DONE) and treat anything unknown as info.
+When a tune or sweep fails, `FAIL` is sent once, last, after the VFO and
+OPERATE are restored, so its message is the one to leave on screen.
 
 ## MacExpert UX guidance (for the client implementation)
 
