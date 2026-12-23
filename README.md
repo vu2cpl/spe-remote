@@ -376,7 +376,7 @@ In a sweep, a sub-band that fails all 3 tries is noted (`SUBBAND_FAILED`) and th
 
 Some faults would fail every try, so they stop the tune or sweep at once: the amp left STBY, the radio link failed, the amp is still in TUNE mode 15 s after a failed try, or its display frames stopped for 3 s with the carrier on (the TUNE LED can't be seen then, so the carrier is cut), or the amp isn't on the radio's band. The limits are constants at the top of `spe/tune_orchestrator.py`.
 
-**The amp must be on the radio's band.** Before pressing TUNE, spe-remote gives the amp up to 5 s to report the band the radio is on. If it doesn't, nothing is keyed and the run ends in `FAIL`, e.g. `amp is on 40m, radio on 10m (28.0740 MHz); nothing keyed`. If the amp changes band while the carrier is on, the carrier is cut at once. This relies on the amp following the radio over CAT. An amp with no CAT link changes band only when it sees the carrier; for that, set `sweep.band_check: false`.
+**The amp must be on the radio's band.** Before pressing TUNE, spe-remote gives the amp up to 5 s to report the band the radio is on. If it doesn't, nothing is keyed and the run ends in `FAIL`, e.g. `amp is on 40m, radio on 10m (28.0740 MHz); nothing keyed`. If the amp changes band while the carrier is on, the carrier is cut at once. The usual causes are a stopped CAT link or an amp switched to its other input, where it follows the other radio. (Only bands are compared: if both radios are on the same band, the check can't tell which input the amp is on.) This relies on the amp following the radio over CAT. An amp with no CAT link changes band only when it sees the carrier; for that, set `sweep.band_check: false`.
 
 Four UIs render the same broadcast stream as a sweep panel:
 
