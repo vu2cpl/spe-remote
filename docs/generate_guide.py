@@ -44,6 +44,7 @@ style_h1 = ParagraphStyle(
 style_h2 = ParagraphStyle(
     "H2", fontName="Helvetica-Bold", fontSize=13,
     textColor=ACCENT, spaceBefore=12, spaceAfter=6,
+    keepWithNext=1,
 )
 style_body = ParagraphStyle(
     "Body", fontName="Helvetica", fontSize=10,
