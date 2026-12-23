@@ -134,6 +134,11 @@ _POLL_INTERVAL = 0.1
 # keycode) in its CSV op_status. Idle CSV polling runs at ~1 s
 # intervals, so 4 s covers several status frames of slack.
 OPER_SWITCH_TIMEOUT = 4.0
+# The amp ignores the OPERATE key while it is in TUNE. When a tune is cut
+# short (carrier never keyed, or taken away) it stays there until it gives
+# up: 4 to 24 s seen on the 1.5K-FA (2026-12-23). So handing OPERATE back
+# waits for the TUNE LED to go off first, up to this long.
+OPER_TUNE_EXIT_TIMEOUT = 40.0
 
 # Time we allow the backend's own event stream (a Flex's post-connect
 # ``sub slice all`` events, TCI's startup dump) to populate its state
@@ -159,6 +164,8 @@ PHASES = (
     "PREFLIGHT_OK",    # amp in STBY, carrier off, ready to send TUNE
     "STBY_SET",        # amp confirmed in STBY (auto-switched from OPERATE
                        # if needed, remembering the prior mode)
+    "OPER_WAIT",       # OPERATE is owed, but the amp is still in TUNE;
+                       # waiting for it to leave
     "OPER_RESTORED",   # amp handed back to OPERATE at the end (only when
                        # it was in OPERATE at the start)
     "VFO_SAVED",       # operator's freq+mode snapshotted before any change
@@ -567,6 +574,14 @@ class TuneOrchestrator:
         self._status("TUNE_FAILED", reason)
         return False
 
+    def _cleanup_fail(self, problem: str) -> None:
+        """Something couldn't be put back. After a failed tune it goes
+        into the closing FAIL (``_finish``), so there is only one;
+        otherwise it is reported now."""
+        self._cleanup_problems.append(problem)
+        if not self._final_fail:
+            self._status("FAIL", problem)
+
     def _finish(self) -> None:
         """End of a run, after everything is restored: release _running
         and, if a tune failed, emit the closing FAIL."""
@@ -785,8 +800,7 @@ class TuneOrchestrator:
                          f"{snap.get('freq')} {snap.get('mode')}")
         except Exception as e:
             logger.exception("Failed to restore radio freq+mode")
-            self._cleanup_problems.append(f"VFO restore: {e}")
-            self._status("FAIL", f"VFO restore: {e}")
+            self._cleanup_fail(f"VFO restore: {e}")
 
     async def _resolve_sweep_band(self, radio: RadioConnection,
                                   requested: str) -> Optional[str]:
@@ -935,11 +949,29 @@ class TuneOrchestrator:
                      "(OPERATE will be restored when the tune is done)")
         return True
 
+    async def _wait_out_tune(self) -> None:
+        """Wait, before the OPERATE key, for the TUNE LED to go off. Runs
+        in cleanup, so it ignores the stop flag. Gives up (and lets the
+        key be tried anyway) after ``OPER_TUNE_EXIT_TIMEOUT``, or when
+        the display frames stop: the LED can't be seen then."""
+        if not self.serial.last_tune_active:
+            return
+        self._status("OPER_WAIT", "amp still in TUNE; OPERATE goes back on "
+                                  "when it leaves TUNE")
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + OPER_TUNE_EXIT_TIMEOUT
+        while (self.serial.last_tune_active and loop.time() < deadline
+               and self.serial.last_rcu_age <= RCU_STALE_TIMEOUT):
+            await asyncio.sleep(_POLL_INTERVAL)
+
     async def _restore_operate(self) -> None:
         """Hand the amp back to OPERATE after a tune that auto-switched
         it to STBY. Cleanup-path best effort: never raises; emits
-        OPER_RESTORED on success, FAIL if the amp won't switch back."""
+        OPER_RESTORED on success, FAIL if the amp won't switch back.
+        The key is a toggle, so it is sent once, and only after the amp
+        has left TUNE (it ignores the key before that)."""
         try:
+            await self._wait_out_tune()
             if self.serial.state.op_status == "Oper":
                 # Operator (or front panel) already put it back.
                 self._status("OPER_RESTORED", "amp already back in OPERATE")
@@ -953,12 +985,10 @@ class TuneOrchestrator:
                 problem = ("couldn't restore OPERATE — amp still "
                            f"{self.serial.state.op_status!r} after "
                            f"{OPER_SWITCH_TIMEOUT}s; check the front panel")
-                self._cleanup_problems.append(problem)
-                self._status("FAIL", problem)
+                self._cleanup_fail(problem)
         except Exception as e:
             logger.exception("Failed to restore OPERATE")
-            self._cleanup_problems.append(f"OPERATE restore: {e}")
-            self._status("FAIL", f"OPERATE restore: {e}")
+            self._cleanup_fail(f"OPERATE restore: {e}")
 
     async def _wait_for_op_status(self, expected: str, timeout: float,
                                   ignore_stop: bool = False) -> bool:

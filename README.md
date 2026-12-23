@@ -426,6 +426,8 @@ A sweep of a limited band only visits the manual's sub-band centres inside the r
 - `python3 -m spe.flex_cli --allow-tx` — interactive SmartSDR command-line driver. Defaults to read-only (`slice list`, `transmit info`); `--allow-tx` unlocks anything that could key the rig. Tail subscribed events with `--watch`.
 - `python3 -m spe.flex_carrier_test` — single-shot 10 W carrier test: connects, sets freq, keys for 3 s, unkeys. For verifying basic Flex connectivity without invoking the orchestrator.
 
+**Handing OPERATE back.** The amp ignores the OPERATE key while it is in TUNE, and after a tune that was cut short it can stay there for up to half a minute. spe-remote waits for the TUNE LED to go off (`OPER_WAIT`), then sends the key once.
+
 ### Constraints
 
 - **One rig per Pi.** spe-remote talks to one Flex; multi-rig setups need separate config / Pi.

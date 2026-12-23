@@ -74,7 +74,8 @@ class FakeSerial:
     def send_command(self, command):
         self.commands.append(command)
         loop = asyncio.get_event_loop()
-        if command == "oper" and self.oper_works:
+        # Like the real amp: OPERATE does nothing while it is in TUNE.
+        if command == "oper" and self.oper_works and not self.last_tune_active:
             new = "Stby" if self.state.op_status == "Oper" else "Oper"
             loop.call_later(0.15, setattr, self.state, "op_status", new)
         elif command == "tune":
@@ -853,6 +854,73 @@ async def t42_input_named_before_band():
           and "CAT link" not in m, str(m))
 
 
+async def t43_operate_restored_after_amp_leaves_tune():
+    """On the amp, 2026-12-23 19:26:22: input changed after the TUNE LED
+    came on, before the carrier. The amp sat in TUNE and ignored the
+    OPERATE key. Wait for it to leave TUNE, then send the key once."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    serial.flex_input = "1"
+    real, seen = serial.send_command, []
+
+    def send(cmd):
+        seen.append((cmd, serial.last_tune_active))
+        real(cmd)
+        if cmd == "tune":
+            loop = asyncio.get_event_loop()
+            loop.call_later(0.02, setattr, serial.state, "input", "2")
+            loop.call_later(0.5, setattr, serial, "last_tune_active", False)
+    serial.send_command = send
+    ok = await orch.tune_band("20m")
+    ns = names(phases)
+    check("t43 stopped without a carrier", not ok
+          and ("carrier", True) not in radio.calls, str(phases))
+    check("t43 amp back in OPERATE", serial.state.op_status == "Oper"
+          and "OPER_RESTORED" in ns, str(ns))
+    check("t43 waited, then one OPERATE key", "OPER_WAIT" in ns
+          and seen == [("oper", False), ("tune", False), ("oper", False)],
+          str(seen))
+    check("t43 one FAIL, last", ns.count("FAIL") == 1 and ns[-1] == "FAIL"
+          and "OPERATE" not in phases[-1][1], str(phases[-1]))
+
+
+async def t44_amp_never_leaves_tune():
+    """The amp stays in TUNE: say so in the one closing FAIL."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    serial.flex_input = "1"
+    real = serial.send_command
+
+    def send(cmd):
+        real(cmd)
+        if cmd == "tune":
+            asyncio.get_event_loop().call_later(
+                0.02, setattr, serial.state, "input", "2")
+    serial.send_command = send
+    to.OPER_SWITCH_TIMEOUT, keep = 0.3, to.OPER_SWITCH_TIMEOUT
+    try:
+        await orch.tune_band("20m")
+    finally:
+        to.OPER_SWITCH_TIMEOUT = keep
+    ns = names(phases)
+    check("t44 one FAIL, last, says both", ns.count("FAIL") == 1
+          and ns[-1] == "FAIL" and "amp switched from input 1" in phases[-1][1]
+          and "couldn't restore OPERATE" in phases[-1][1], str(phases[-2:]))
+
+
+async def t45_stop_mid_tune_restores_operate():
+    """Stop pressed with the carrier on: the amp leaves TUNE a little
+    later, and OPERATE still comes back."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    radio.plan[None] = ["hang"]
+    task = asyncio.ensure_future(orch.tune_single())
+    while ("carrier", True) not in radio.calls:
+        await asyncio.sleep(0.01)
+    orch.stop()
+    await task
+    check("t45 aborted, amp back in OPERATE", "ABORT" in names(phases)
+          and "OPER_RESTORED" in names(phases)
+          and serial.state.op_status == "Oper", str(phases))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
@@ -878,7 +946,9 @@ async def main():
               t36_other_input_same_band, t37_follows_where_flex_is,
               t38_flex_never_shown, t39_input_checked_without_band_check,
               t40_input_changes_mid_carrier, t41_other_radio_kind,
-              t42_input_named_before_band):
+              t42_input_named_before_band,
+              t43_operate_restored_after_amp_leaves_tune,
+              t44_amp_never_leaves_tune, t45_stop_mid_tune_restores_operate):
         await t()
     print()
     if FAILURES:
@@ -901,4 +971,5 @@ if __name__ == "__main__":
     to.RESULT_SETTLE = 0.02
     to.RESULT_TIMEOUT = 0.3
     to.AMP_BAND_TIMEOUT = 0.4
+    to.OPER_TUNE_EXIT_TIMEOUT = 0.8
     asyncio.run(main())

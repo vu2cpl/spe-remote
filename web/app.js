@@ -349,7 +349,7 @@
   // Sends `tune_band:<band>` and `tune_stop` over WS; reacts to the
   // server's `tune_event` JSON broadcasts to drive the panel UI.
   // Phases the server emits (see spe/tune_orchestrator.py PHASES):
-  //   STARTED PREFLIGHT_OK STBY_SET OPER_RESTORED VFO_SAVED FREQ_SET
+  //   STARTED PREFLIGHT_OK STBY_SET OPER_WAIT OPER_RESTORED VFO_SAVED FREQ_SET
   //   TUNE_SENT LED_ON CARRIER_ON LED_OFF TUNE_CHECKED TUNE_FAILED
   //   TUNE_RETRY SUBBAND_FAILED CARRIER_OFF VFO_RESTORED
   //   SUCCESS FAIL ABORT
