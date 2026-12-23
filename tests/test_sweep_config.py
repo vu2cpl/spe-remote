@@ -75,6 +75,11 @@ check("describe names both", "IARU Region 1 + limits_khz for 80m" in s.describe(
 s = sweep({"region": "mars"})
 check("unknown region: none, limits_khz still read",
       s.region == "" and s.effective_limits() == {})
+check("band_check on by default", sweep({}).band_check is True)
+check("band_check: false turns it off",
+      sweep({"band_check": False}).band_check is False)
+check("band_check: not a bool, stays on",
+      sweep({"band_check": "maybe"}).band_check is True)
 check("no region, no limits: describe empty", sweep({}).describe() == "")
 check("limits only: custom", sweep({"limits_khz": {"80m": [3500, 3700]}})
       .describe() == "custom: 80m 3500-3700 kHz")

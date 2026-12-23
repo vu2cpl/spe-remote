@@ -133,7 +133,10 @@ def main() -> None:
         radio_controller=radio_controller,
         on_status=AmplifierWebSocket.broadcast_tune_event,
         sweep_limits=config.sweep.effective_limits(),
+        band_check=config.sweep.band_check,
     )
+    if not config.sweep.band_check:
+        logger.info("Tune band check off (sweep.band_check: false)")
     if config.sweep.describe():
         logger.info("Band sweep band plan: %s", config.sweep.describe())
     logger.info(

@@ -147,6 +147,10 @@ class SweepConfig:
     """
     region: str = ""
     limits_khz: dict = field(default_factory=dict)
+    # Refuse to key a tune while the amp reports a different band from the
+    # radio. Turn off only for an amp with no CAT link to the radio, which
+    # changes band once it sees the carrier.
+    band_check: bool = True
 
     def effective_limits(self) -> dict:
         """The region's limits with ``limits_khz`` laid over them."""
@@ -397,6 +401,12 @@ def _load_sweep(sweep: SweepConfig, raw: dict) -> None:
             sweep.region = region_key(raw["region"])
         except ValueError as e:
             logger.warning(f"sweep.region: {e}; no band plan applied")
+    if "band_check" in raw:
+        if isinstance(raw["band_check"], bool):
+            sweep.band_check = raw["band_check"]
+        else:
+            logger.warning(f"sweep.band_check: {raw['band_check']!r} is not "
+                           "true or false; the check stays on")
     limits = raw.get("limits_khz")
     if limits is None:
         return

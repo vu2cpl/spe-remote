@@ -37,6 +37,7 @@ sys.modules["tornado"] = _fake_tornado
 sys.modules["tornado.websocket"] = _fake_ws
 
 from spe.tune_orchestrator import TuneOrchestrator  # noqa: E402
+from spe.spe_band_table import band_for_freq as to_band  # noqa: E402
 
 
 class FakeState:
@@ -100,11 +101,18 @@ class FakeRadio:
         self.plan = {}
         self._after_off = None
         self._cur_freq = None
+        # Does the amp follow the radio's freq over CAT, and how fast?
+        self.amp_follows = True
+        self.follow_delay = 0.02
 
     async def set_frequency(self, channel, freq_mhz):
         self.calls.append(("freq", channel, freq_mhz))
         self.state.setdefault(channel, {})["freq"] = f"{freq_mhz:.6f}"
         self._cur_freq = round(freq_mhz, 4)
+        band = to_band(freq_mhz)
+        if self.amp_follows and band:
+            asyncio.get_event_loop().call_later(
+                self.follow_delay, setattr, self._serial.state, "band", band)
 
     async def set_mode(self, channel, mode):
         self.calls.append(("mode", channel, mode))
@@ -183,7 +191,7 @@ class FakeController:
 
 
 def make(op_status="Stby", band="20m", freq="14.074000", oper_works=True,
-         radio_none=False, mode="USB", sweep_limits=None):
+         radio_none=False, mode="USB", sweep_limits=None, band_check=True):
     serial = FakeSerial(op_status, band, oper_works)
     radio = FakeRadio(serial, freq, mode)
     ctrl = FakeController(radio)
@@ -194,7 +202,7 @@ def make(op_status="Stby", band="20m", freq="14.074000", oper_works=True,
     phases = []
     orch = TuneOrchestrator(serial, ctrl,
                             on_status=lambda p, m: phases.append((p, m)),
-                            sweep_limits=sweep_limits)
+                            sweep_limits=sweep_limits, band_check=band_check)
     return orch, serial, radio, phases
 
 
@@ -676,6 +684,85 @@ async def t29_restore_problem_kept_in_closing_fail():
           and "no power" in m and "couldn't restore OPERATE" in m, str(m))
 
 
+async def t30_amp_not_following_keys_nothing():
+    """2026-12-23: radio on 10m, amp stuck on 40m. No TUNE key, no
+    carrier, no retry; VFO and OPERATE handed back."""
+    orch, serial, radio, phases = make(op_status="Oper", band="40m",
+                                       freq="28.074000")
+    radio.amp_follows = False
+    ok = await orch.tune_band("40m")
+    p, m = phases[-1]
+    check("t30 returns False", not ok, str(phases))
+    check("t30 no TUNE key", "tune" not in serial.commands,
+          str(serial.commands))
+    check("t30 no carrier", ("carrier", True) not in radio.calls)
+    check("t30 closing FAIL names both bands", p == "FAIL"
+          and "amp is on 40m, radio on 10m" in m and "nothing keyed" in m
+          and "(0/17 tuned)" in m, str(m))
+    check("t30 no retry, one step", "TUNE_RETRY" not in names(phases)
+          and len(swept(phases)) == 1, str(names(phases)))
+    check("t30 VFO and OPERATE restored", {"VFO_RESTORED", "OPER_RESTORED"}
+          <= set(names(phases)), str(names(phases)))
+
+
+async def t31_amp_follows_late():
+    """The amp needs a moment after a band change: wait, then tune."""
+    orch, serial, radio, phases = make(band="40m", freq="28.074000",
+                                       sweep_limits={"10m": (28000, 28200)})
+    radio.follow_delay = 0.2
+    ok = await orch.tune_band("10m")
+    check("t31 sweep passes once the amp follows", ok, str(phases))
+
+
+async def t32_amp_leaves_band_mid_carrier():
+    """The amp drops back to 40m with the carrier on: cut it, stop."""
+    orch, serial, radio, phases = make(band="10m", freq="28.074000")
+    radio.plan[28.05] = ["hang"]
+    real = radio.tune_carrier
+
+    async def flip(on):
+        await real(on)
+        if on:
+            asyncio.get_event_loop().call_later(
+                0.1, setattr, serial.state, "band", "40m")
+    radio.tune_carrier = flip
+    ok = await orch.tune_band("10m")
+    p, m = phases[-1]
+    check("t32 returns False", not ok, str(phases))
+    check("t32 closing FAIL says the amp changed band", p == "FAIL"
+          and "amp changed to 40m during the tune, radio on 10m" in m
+          and "carrier cut" in m, str(m))
+    check("t32 one try, carrier off", serial.commands.count("tune") == 1
+          and radio.calls.count(("carrier", False)) == 1, str(radio.calls))
+
+
+async def t33_band_check_off():
+    """band_check off (no CAT link): the old behaviour, the amp's band is
+    not compared."""
+    orch, serial, radio, phases = make(band="40m", band_check=False)
+    radio.amp_follows = False
+    ok = await orch.tune_band("20m")
+    check("t33 sweep runs", ok, str(phases))
+
+
+async def t34_stale_status_keys_nothing():
+    """The band matches, but the amp's status frames stopped long ago."""
+    orch, serial, radio, phases = make()
+    serial.last_state_age = 99.0
+    ok = await orch.tune_single()
+    check("t34 refuses, nothing keyed", not ok
+          and "tune" not in serial.commands
+          and "no fresh status" in phases[-1][1], str(phases))
+
+
+async def t35_single_tune_checks_band_too():
+    orch, serial, radio, phases = make(band="40m")   # radio on 20m
+    ok = await orch.tune_single()
+    check("t35 refuses, nothing keyed", not ok
+          and "tune" not in serial.commands
+          and "amp is on 40m, radio on 20m" in phases[-1][1], str(phases))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
@@ -693,7 +780,11 @@ async def main():
               t26_amp_stuck_in_tune_stops_sweep,
               t27_stop_between_tries_sends_no_more_tune,
               t28_carrier_off_failure_stops_the_sweep,
-              t29_restore_problem_kept_in_closing_fail):
+              t29_restore_problem_kept_in_closing_fail,
+              t30_amp_not_following_keys_nothing,
+              t31_amp_follows_late, t32_amp_leaves_band_mid_carrier,
+              t33_band_check_off, t34_stale_status_keys_nothing,
+              t35_single_tune_checks_band_too):
         await t()
     print()
     if FAILURES:
@@ -715,4 +806,5 @@ if __name__ == "__main__":
     to.TUNE_EXIT_TIMEOUT = 0.4
     to.RESULT_SETTLE = 0.02
     to.RESULT_TIMEOUT = 0.3
+    to.AMP_BAND_TIMEOUT = 0.4
     asyncio.run(main())
