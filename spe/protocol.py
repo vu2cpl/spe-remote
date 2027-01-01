@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, asdict
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,8 @@ WARNING_MAP = {
     "R": "POWER SWITCH HELD BY REMOTE",
     "T": "COMBINER OVERHEATING",
     "C": "COMBINER FAULT",
+    # 1.3K-FA firmware 09_11_21_B_V3 (found by danweecc/SPE-dash).
+    "2": "SO2R ANTENNA SELECTION ERROR",
     "N": "",
 }
 
@@ -100,11 +103,26 @@ ERROR_MAP = {
     "N": "",
 }
 
-# Amp ID code pattern: 2 digits + K (e.g. 13K, 15K, 20K). The byte offsets
+
+
+def letter_text(table: dict, letter: str, word: str) -> str:
+    """Text for a STATUS warning / alarm letter. An unknown letter is
+    shown as ``WARNING x`` / ``ALARM x`` rather than blanked, so a code
+    we don't know yet is still seen (SPE-dash does the same)."""
+    letter = letter.strip()
+    if not letter:
+        return ""
+    if letter in table:
+        return table[letter]
+    return f"{word} {letter}"
+
+
+# Amp ID code pattern: 2 digits + a capital letter (13K, 15K, 20K, and 15T
+# for the 1.5K-FA Taurus). The byte offsets
 # in the CSV status frame have been observed to shift by ±1 between firmware
 # revisions / framing variants, so we scan the first few fields rather than
 # trusting a fixed index.
-_MODEL_RE = re.compile(r"^\d{2}K$")
+_MODEL_RE = re.compile(r"^\d{2}[A-Z]$")
 # Whether we've logged a sample of the parsed CSV fields yet. Helps debug
 # field-offset drift on new firmwares without spamming the log.
 _logged_first_parse = False
@@ -115,24 +133,135 @@ _logged_first_parse = False
 #    1 | 40m| 1 | A |FLEX | LOW |--.--| 29.C
 _HOME_HEADINGS = re.compile(r"IN .BAND.ANT.BNK. CAT .", re.DOTALL)
 _LCD_COLUMNS = 40
+_LCD_ROWS = 8
+# The screen text starts at payload byte 5 (frame byte 9): 8 rows of 40.
+_LCD_TEXT_AT = 5
+# Payload byte 4 (frame byte 8) holds active-low indicators.
+_IND_TUNE_LED = 0x40     # clear: front-panel TUNE LED on
+_IND_MENU = 0x20         # clear: a SET menu page is open (SPE-dash)
+# The °C / °F glyph pair at the end of the home screen's value row:
+# 0xAA (the degree glyph), then 'C' or 'F' minus 0x20 (SPE-dash found it
+# at frame bytes 327-328; seen on a 1.5K-FA on 2027-01-01).
+_DEGREE_GLYPH = 0xAA
+_UNIT_CODES = {0x23: "C", 0x26: "F"}
+
+
+def _lcd_text(payload: bytes) -> str:
+    """The display bytes as text. Display characters are ASCII minus
+    0x20; glyph codes come out as non-ASCII characters."""
+    return "".join(chr((b + 0x20) & 0xFF) for b in payload)
+
+
+def _home_value_row(payload: bytes) -> int | None:
+    """Payload index where the home screen's value row starts (the row
+    under ``IN |BAND|ANT|BNK| CAT |…``), or None when the screen shows
+    anything else or the frame is cut short."""
+    m = _HOME_HEADINGS.search(_lcd_text(payload))
+    if m is None:
+        return None
+    start = m.start() + _LCD_COLUMNS
+    if len(payload) < start + _LCD_COLUMNS:
+        return None
+    return start
 
 
 def parse_home_screen(payload: bytes) -> tuple[str, str] | None:
     """``(input, CAT type)`` from an RCU display payload, e.g. ``("1",
     "FLEX")``: the amp's selected input and the CAT type set for it.
     None when the screen shows anything else (menus, another layout) or
-    the frame is cut short. Display characters are ASCII minus 0x20."""
-    text = "".join(chr((b + 0x20) & 0xFF) for b in payload)
-    m = _HOME_HEADINGS.search(text)
-    if m is None:
+    the frame is cut short."""
+    start = _home_value_row(payload)
+    if start is None:
         return None
-    row = text[m.start() + _LCD_COLUMNS:m.start() + 2 * _LCD_COLUMNS]
-    if len(row) < _LCD_COLUMNS:
-        return None
+    row = _lcd_text(payload[start:start + _LCD_COLUMNS])
     port, cat = row[0:3].strip(), row[17:22].strip()
     if not port.isdigit() or not cat.isascii() or not cat.isprintable():
         return None
     return port, cat
+
+
+def home_screen_temp_unit(payload: bytes) -> str | None:
+    """``"C"`` or ``"F"``: the unit the amp shows its temperature in, read
+    from the end of the home screen's value row (``29°C``). None when the
+    home screen isn't shown or its TEMP column isn't where a 1.3K / 1.5K
+    puts it (another layout is left to the config setting)."""
+    start = _home_value_row(payload)
+    if start is None:
+        return None
+    heading = _lcd_text(payload[start - _LCD_COLUMNS:start])
+    if heading[-4:] != "TEMP":
+        return None
+    glyph, code = payload[start + 38], payload[start + 39]
+    if glyph != _DEGREE_GLYPH:
+        return None
+    return _UNIT_CODES.get(code)
+
+
+def indicator_tune_led(payload: bytes) -> bool | None:
+    """True when the front-panel TUNE LED is on (payload byte 4 bit 0x40
+    clear). None for a frame too short to carry the byte."""
+    if len(payload) <= 4:
+        return None
+    return (payload[4] & _IND_TUNE_LED) == 0
+
+
+def menu_page_open(payload: bytes) -> bool:
+    """True when a SET menu page is open on the amp: payload byte 4 bit
+    0x20 clear (SPE-dash, captured on a 1.3K-FA: menu ``D8``, STANDBY
+    ``F8``, OPERATE ``E8``; a 1.5K-FA showed the same ``F8`` / ``E8`` on
+    its home screens) *and* the home screen is not shown. The second
+    test guards against the bit meaning something else on a firmware
+    nobody has checked: a screen with the home table is never a menu."""
+    if len(payload) <= 4 or payload[4] & _IND_MENU:
+        return False
+    return _home_value_row(payload) is None
+
+
+# Words on the normal screens that say nothing about an event: the
+# STANDBY title and mode word, and the OPERATE screen's meter labels
+# (``PA OUT``, ``I PA``) and readings (``0 W pep``, ``0.0 A``).
+_SCREEN_FIXED = ("EXPERT", "Solid State", "Fully Automatic", "Standby",
+                 "Operate", "PA OUT", "I PA")
+_METER_READING = re.compile(r"^[\d.]+ (W|W pep|A)$")
+_RUN_RE = re.compile(r"[ -~]{3,}")
+
+
+def screen_lines(payload: bytes) -> list[str]:
+    """The display's readable text, one string per row that has some:
+    printable runs of 3 or more characters, spaces tidied, runs joined
+    with `` / ``. The home table's two rows are left out (their values
+    are in STATUS already)."""
+    text = _lcd_text(payload[_LCD_TEXT_AT:_LCD_TEXT_AT
+                             + _LCD_ROWS * _LCD_COLUMNS])
+    home = _home_value_row(payload)
+    skip_from = (home - _LCD_TEXT_AT - _LCD_COLUMNS) if home is not None else None
+    lines = []
+    for r in range(_LCD_ROWS):
+        at = r * _LCD_COLUMNS
+        if skip_from is not None and at >= skip_from:
+            break
+        runs = [" ".join(run.split()) for run in _RUN_RE.findall(
+            text[at:at + _LCD_COLUMNS])]
+        runs = [run for run in runs if len(run) >= 3]
+        if runs:
+            lines.append(" / ".join(runs))
+    return lines
+
+
+def screen_message(payload: bytes) -> str:
+    """What the screen says beyond its fixed layout, e.g. ``CAT ERROR``:
+    :func:`screen_lines` less the title (``EXPERT 1.5K-FA``, ``Solid
+    State``, ``Fully Automatic``), the mode word and meter scales. Empty
+    on a normal home screen."""
+    keep = []
+    for line in screen_lines(payload):
+        for run in line.split(" / "):
+            if run.startswith(_SCREEN_FIXED) or _METER_READING.match(run):
+                continue
+            if not any(c.isalpha() for c in run):
+                continue            # meter scales: "0 125 250 375 500"
+            keep.append(run)
+    return " / ".join(keep)
 
 
 @dataclass
@@ -184,8 +313,19 @@ class AmplifierState:
     # menu. The server stamps it onto every state so clients can render
     # the right symbol and scale gauges. "C" or "F".
     temperature_unit: str = "C"
+    # True while temperature_unit follows the amp's own display (config
+    # amp.temperature_unit: auto, the default); False when the config or
+    # the web toggle has fixed it to C or F.
+    temperature_unit_auto: bool = False
     warnings: str = ""
     error: str = ""
+    # The latest alarm or trip, kept until a newer one replaces it, so a
+    # client can still show an alarm that was in STATUS for only a moment
+    # (see spe/trip_watch.py). None until one has happened since start:
+    #   {"at": epoch s, "kind": "alarm" | "trip", "alarm": text or "",
+    #    "warnings": [texts], "message": screen text such as "CAT ERROR",
+    #    "screen": [display lines]}
+    alarm_event: Optional[dict] = None
     # Front-panel TUNE LED state, decoded from byte 4 bit 6 of the
     # most recent RCU LCD frame (see serial_handler.last_tune_active).
     # Stamped onto every state broadcast so all WS clients see when
@@ -283,8 +423,8 @@ def parse_status(line: str) -> AmplifierState | None:
             pa_temp=data[15],
             pa_temp_lower=pa_temp_lower,
             pa_temp_combiner=pa_temp_combiner,
-            warnings=WARNING_MAP.get(data[18], ""),
-            error=ERROR_MAP.get(data[19], ""),
+            warnings=letter_text(WARNING_MAP, data[18], "WARNING"),
+            error=letter_text(ERROR_MAP, data[19], "ALARM"),
         )
     except (IndexError, KeyError) as e:
         logger.warning(f"Failed to parse status line: {e}")

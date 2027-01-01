@@ -22,6 +22,7 @@ from spe.power_control import PowerController
 from spe.websocket_handler import AmplifierWebSocket
 from spe.radio_controller import RadioController
 from spe.tune_orchestrator import TuneOrchestrator
+from spe.operate_guard import OperateGuard
 from spe.update_check import UpdateChecker
 
 
@@ -163,6 +164,15 @@ def main() -> None:
         )
         serial_handler.add_rcu_listener(tcp_passthrough.on_rcu_frame)
 
+    # OPERATE from a WebSocket client goes through the failsafe for a SET
+    # menu left open on the amp (presses DISPLAY once, then OPERATE again).
+    operate_guard = OperateGuard(
+        serial_handler,
+        notify=AmplifierWebSocket.broadcast_notice,
+        tune_orchestrator=tune_orchestrator,
+        amp_alive_threshold=config.polling.amp_alive_threshold,
+    )
+
     AmplifierWebSocket.configure(
         serial_handler=serial_handler,
         power_controller=power_controller,
@@ -172,6 +182,7 @@ def main() -> None:
         config_path=config_path,
         heartbeat=config.polling.heartbeat,
         amp_alive_threshold=config.polling.amp_alive_threshold,
+        operate_guard=operate_guard,
     )
 
     # GitHub release check: own daemon thread, first look ~60 s after

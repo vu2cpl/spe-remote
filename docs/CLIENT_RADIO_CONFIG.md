@@ -109,6 +109,22 @@ The phase string is open-ended — latch on the well-known terminals
 (SUCCESS / FAIL / ABORT / SWEEP_DONE) and treat anything unknown as info.
 When a tune or sweep fails, `FAIL` is sent once, last, after the VFO and
 OPERATE are restored, so its message is the one to leave on screen.
+With a SET menu open on the amp the tune stops before the TUNE key with
+"a SET menu is open on the amp; close it (DISPLAY) and start again".
+
+## Notices and alarm events (2027-01-01)
+
+Two additions a client can pick up (both ideas from danweecc/SPE-dash; full
+shapes in the README's WebSocket API):
+
+- `{"amp_notice": text, "level": "info" | "warning", "ts": t}` — e.g.
+  "OPERATE refused: the amp stayed in STANDBY" from the OPERATE failsafe. No
+  `op_status` key, so a state decoder must not accept it (MacExpert's doesn't:
+  `op_status` is required). Show it like `RADIO_ERROR`, in the error banner.
+- State gains `alarm_event` (the latest alarm or trip, or `null`) and
+  `temperature_unit_auto`. An app that shows alarms can show `alarm_event`
+  once the live `error` is empty: `kind`, `alarm`, `message` (the screen
+  text, e.g. `CAT ERROR`) and `at` (epoch s).
 
 ## MacExpert UX guidance (for the client implementation)
 

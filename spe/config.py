@@ -90,12 +90,12 @@ class RadioConfig:
 class AmpConfig:
     """Amp-side characteristics that the protocol doesn't report.
 
-    The SPE returns temperatures as unit-less integers — the user picks
-    Celsius or Fahrenheit in the front-panel setup menu. This setting must
-    match that choice so the web client can render the right unit symbol
-    and scale gauges/thresholds correctly.
+    The STATUS frame gives temperatures as unit-less numbers — the user
+    picks Celsius or Fahrenheit in the front-panel setup menu. The amp's
+    home screen shows the unit (``29°C``), so "auto" follows it. "C" or
+    "F" fixes the unit, for a screen layout the server can't read.
     """
-    temperature_unit: str = "C"  # "C" or "F"
+    temperature_unit: str = "auto"  # "auto", "C" or "F"
 
 
 @dataclass
@@ -188,6 +188,14 @@ class AppConfig:
     log_level: str = "INFO"
 
 
+def normalise_temperature_unit(unit) -> str:
+    """"auto", "C" or "F" from whatever config.yaml or a client gave."""
+    u = str(unit).strip().upper()
+    if u.startswith("A"):
+        return "auto"
+    return "F" if u.startswith("F") else "C"
+
+
 def persist_temperature_unit(unit: str, path: str = "config.yaml") -> bool:
     """Rewrite ``amp.temperature_unit`` in ``config.yaml`` in place.
 
@@ -196,7 +204,7 @@ def persist_temperature_unit(unit: str, path: str = "config.yaml") -> bool:
     ``amp:`` section doesn't exist yet, append a minimal one. Returns
     True on success.
     """
-    unit = "F" if str(unit).upper().startswith("F") else "C"
+    unit = normalise_temperature_unit(unit)
     p = Path(path)
     if not p.exists():
         logger.warning(f"Cannot persist unit: {path} does not exist")
@@ -457,10 +465,10 @@ def load_config(path: str = "config.yaml") -> AppConfig:
             for k, v in raw["amp"].items():
                 if hasattr(config.amp, k):
                     setattr(config.amp, k, v)
-            # Normalise the unit to a single uppercase letter so downstream
-            # comparisons don't have to handle "c" / "celsius" / "F" / etc.
-            unit = str(config.amp.temperature_unit).strip().upper()[:1]
-            config.amp.temperature_unit = "F" if unit == "F" else "C"
+            # Normalise so downstream comparisons don't have to handle
+            # "c" / "celsius" / "Auto" / etc.
+            config.amp.temperature_unit = normalise_temperature_unit(
+                config.amp.temperature_unit)
 
         if "flex" in raw:
             for k, v in raw["flex"].items():

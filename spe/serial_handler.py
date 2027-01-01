@@ -68,8 +68,10 @@ from spe.config import SerialConfig, PollingConfig
 from spe.protocol import (
     CMD_REQUEST, CMD_RCU_ON, CMD_RCU_OFF, COMMANDS,
     RESP_STATUS_CNT, RESP_RCU_TYPE, parse_home_screen,
-    AmplifierState, parse_status,
+    AmplifierState, parse_status, home_screen_temp_unit, menu_page_open,
+    indicator_tune_led,
 )
+from spe.trip_watch import CAPTURE_S, TripWatch
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,18 @@ _RECONNECT_DELAY = 3.0     # after a real serial error (unchanged behaviour)
 # mean the write side has stopped.
 _OUT_STUCK_AFTER = 2.0     # seconds
 _STOP_DRAIN = 0.5          # stop(): how long RCU_OFF may take to leave
+
+# After a trip capture: the amp counts as still answering if a frame came
+# this recently (RCU frames arrive every _RCU_TICK_INTERVAL).
+_TRIP_ANSWERING = 1.5      # seconds
+
+
+def _unit_mode(unit) -> str:
+    """config / WebSocket value -> "auto", "C" or "F"."""
+    u = str(unit).strip().upper()
+    if u.startswith("A"):
+        return "auto"
+    return "F" if u.startswith("F") else "C"
 
 
 def _close_quietly(port) -> None:
@@ -208,14 +222,20 @@ class SerialHandler:
         self.on_state_update = on_state_update
         self.on_rcu_frame = on_rcu_frame
         # Stamped onto every parsed state so clients can render the right
-        # unit symbol. The amp itself doesn't tell us — has to be set
-        # in config.yaml to match the front-panel setup menu.
-        self.temperature_unit = "F" if str(temperature_unit).upper().startswith("F") else "C"
+        # unit symbol. STATUS doesn't carry it; the home screen does
+        # (``29°C``). "auto" (the default) follows the screen, starting
+        # from C until it has been seen; "C" / "F" fix it (config.yaml or
+        # the web toggle), for a screen layout we can't read.
+        self._temp_auto = _unit_mode(temperature_unit) == "auto"
+        self.temperature_unit = ("C" if self._temp_auto
+                                 else _unit_mode(temperature_unit))
+        self._amp_temp_unit: Optional[str] = None   # last seen on the screen
 
         self._port: serial.Serial | None = None
         self._connected = False
         self._running = False
-        self._state = AmplifierState(temperature_unit=self.temperature_unit)
+        self._state = AmplifierState(temperature_unit=self.temperature_unit,
+                                     temperature_unit_auto=self._temp_auto)
 
         self._command_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._write_lock = threading.Lock()
@@ -349,6 +369,12 @@ class SerialHandler:
         # to WS clients as the ``tune_active`` field on each state
         # broadcast.
         self._last_tune_active: bool = False
+        # A SET menu page is open on the amp (protocol.menu_page_open).
+        # The sweep won't press TUNE and the OPERATE failsafe presses
+        # DISPLAY only while this is True. False until a frame says so.
+        self._last_menu_open: bool = False
+        # Alarm latch + trip log (spe/trip_watch.py).
+        self.trip_watch = TripWatch()
 
     @property
     def state(self) -> AmplifierState:
@@ -420,6 +446,18 @@ class SerialHandler:
         for False before stepping to the next sweep frequency).
         """
         return self._last_tune_active
+
+    @property
+    def last_menu_open(self) -> bool:
+        """True iff the most recent RCU frame showed a SET menu page
+        (``protocol.menu_page_open``). Pair with ``last_rcu_age``: it
+        keeps its last value while no frames arrive."""
+        return self._last_menu_open
+
+    @property
+    def temperature_unit_mode(self) -> str:
+        """"auto", "C" or "F": the setting, not the unit in use."""
+        return "auto" if self._temp_auto else self.temperature_unit
 
     @property
     def connected(self) -> bool:
@@ -499,26 +537,38 @@ class SerialHandler:
             logger.warning(f"Command dropped, serial port is down: {command}")
             return
         self._command_queue.put_nowait(cmd_bytes)
+        self.trip_watch.note_command(command, time.monotonic())
         logger.info(f"Queued command: {command}")
 
     def set_temperature_unit(self, unit: str) -> str:
-        """Update the unit stamped onto subsequent state broadcasts.
+        """Set the temperature unit: "auto" (follow the amp's screen),
+        "C" or "F" (fixed).
 
         Also patches the cached _state and re-fires the on_state_update
         callback, so connected clients flip immediately without having
-        to wait for the next CSV poll. Returns the normalised unit ('C'
-        or 'F') that was actually set.
+        to wait for the next CSV poll. Returns the normalised setting
+        ("auto", "C" or "F").
         """
-        unit = "F" if str(unit).upper().startswith("F") else "C"
-        if unit != self.temperature_unit:
+        mode = _unit_mode(unit)
+        auto = mode == "auto"
+        unit = (self._amp_temp_unit or self.temperature_unit) if auto else mode
+        if auto != self._temp_auto or unit != self.temperature_unit:
+            self._temp_auto = auto
             self.temperature_unit = unit
             self._state.temperature_unit = unit
-            try:
-                self.on_state_update(self._state)
-            except Exception as e:
-                logger.warning(f"State callback during unit change failed: {e}")
-            logger.info(f"Temperature unit changed to {unit}")
-        return unit
+            self._state.temperature_unit_auto = auto
+            self._rebroadcast("unit change")
+            logger.info("Temperature unit set to %s%s", mode,
+                        f" (the amp shows °{unit})" if auto and self._amp_temp_unit
+                        else "")
+        return mode
+
+    def _rebroadcast(self, why: str) -> None:
+        """Send the cached state again (a field changed between polls)."""
+        try:
+            self.on_state_update(self._state)
+        except Exception as e:
+            logger.warning(f"State callback during {why} failed: {e}")
 
     # ------------------------------------------------------------------
     # Port open / close
@@ -1053,6 +1103,7 @@ class SerialHandler:
                 # The protocol doesn't tell us C vs F, so without this the
                 # web client would have to assume one.
                 state.temperature_unit = self.temperature_unit
+                state.temperature_unit_auto = self._temp_auto
                 state.tune_active = self._last_tune_active
                 # Diagnostic: log every op_status transition with the raw
                 # decoded line + parsed (op,tx). Helps tell apart:
@@ -1116,9 +1167,18 @@ class SerialHandler:
                 self._pout_peak_key = pout_key
                 state.p_out_peak = round(self._pout_peak, 1)
 
-                self._state = state
                 now = time.monotonic()
                 self._note_amp_frame(now)
+                # The trip log must never cost a state update.
+                try:
+                    _, capture = self.trip_watch.on_state(
+                        state, now, self._last_tune_active)
+                    state.alarm_event = self.trip_watch.event
+                    if capture and self._loop is not None:
+                        self._loop.call_later(CAPTURE_S + 0.1, self._finish_trip)
+                except Exception:
+                    logger.exception("Trip watch failed on a STATUS frame")
+                self._state = state
                 self._last_state_at = now
                 self._last_csv_raw = raw
                 self.on_state_update(state)
@@ -1160,6 +1220,41 @@ class SerialHandler:
         seen = [t for t in (self._last_state_at, self._last_rcu_at) if t != 0.0]
         if seen and now - max(seen) >= self._alive_threshold:
             self._last_csv_raw = None
+        if not seen or now - max(seen) >= self._alive_threshold:
+            self.trip_watch.note_alive_start(now)
+
+    def _finish_trip(self) -> None:
+        """End of a trip capture (spe/trip_watch.py), on the loop. Runs on
+        a timer so it also ends when the amp has gone silent."""
+        now = time.monotonic()
+        seen = max(self._last_state_at, self._last_rcu_at)
+        try:
+            changed = self.trip_watch.finish(now, now - seen <= _TRIP_ANSWERING)
+        except Exception:
+            logger.exception("Trip watch failed ending a capture")
+            return
+        if changed:
+            self._state.alarm_event = self.trip_watch.event
+            if self._last_csv_raw is not None:
+                self._rebroadcast("trip report")
+
+    def _note_temp_unit(self, unit: Optional[str]) -> None:
+        """The unit the home screen shows; applied in auto mode."""
+        if unit is None:
+            return
+        if unit != self._amp_temp_unit:
+            self._amp_temp_unit = unit
+            logger.info("Amp display shows temperatures in °%s%s", unit,
+                        "" if self._temp_auto else
+                        f" (config fixes °{self.temperature_unit})")
+        if self._temp_auto and unit != self.temperature_unit:
+            self.temperature_unit = unit
+            self._state.temperature_unit = unit
+            # Only a state from this alive period goes out again: before
+            # the first STATUS frame the cached state is a default one
+            # (or an old one), and a client could take it for "amp on".
+            if self._last_csv_raw is not None:
+                self._rebroadcast("unit change")
 
     def _emit_rcu_frame(self, payload: bytes) -> None:
         # Stamp liveness unconditionally — even with no RCU consumer
@@ -1172,6 +1267,16 @@ class SerialHandler:
             self.flex_input = home[0]
             logger.info("FlexRadio is on amp input %s (display: CAT FLEX)",
                         self.flex_input)
+        try:
+            self._note_temp_unit(home_screen_temp_unit(payload))
+            menu = menu_page_open(payload)
+            if menu != self._last_menu_open:
+                self._last_menu_open = menu
+                logger.info("Amp display: SET menu %s (indicator byte %02X)",
+                            "open" if menu else "closed",
+                            payload[4] if len(payload) > 4 else 0)
+        except Exception:
+            logger.exception("Reading the display frame failed")
         # Track the TUNE LED state directly from the RCU LCD frame —
         # byte 4 bit 6 (mask 0x40). CLEAR = LED on (amp is in TUNE
         # mode, covers both "waiting for carrier" and "ATU sweeping").
@@ -1181,8 +1286,13 @@ class SerialHandler:
         # ``last_tune_active`` to decide when to start / stop the
         # Flex carrier; the state JSON ``tune_active`` field
         # surfaces it to all WS clients.
-        if len(payload) > 4:
-            self._last_tune_active = (payload[4] & 0x40) == 0
+        led = indicator_tune_led(payload)
+        if led is not None:
+            self._last_tune_active = led
+        try:
+            self.trip_watch.on_screen(payload, self._last_tune_active, now)
+        except Exception:
+            logger.exception("Trip watch failed on a display frame")
         if self.on_rcu_frame:
             try:
                 self.on_rcu_frame(payload)

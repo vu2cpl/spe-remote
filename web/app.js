@@ -37,6 +37,11 @@
           handleRadioConfig(d.radio, d.persisted);
         } else if (d.tune_event) {
           handleTuneEvent(d);
+        } else if (d.amp_notice) {
+          // One-line server message, e.g. "OPERATE refused: the amp
+          // stayed in STANDBY" (spe/operate_guard.py).
+          showNotice(d.amp_notice, d.level === "warning" ? "warning" : "power-ok", 6000);
+          if (d.level === "warning") Sound.play("fail");
         } else if (d.heartbeat) {
           // presence heartbeat — no UI surface yet
         } else if (d.op_status) {
@@ -57,8 +62,30 @@
   window.sendCmd = function (cmd) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(cmd);
+      // A drop to STANDBY right after our own OPERATE key is no alert.
+      if (cmd === "oper") lastOwnOperAt = Date.now();
     }
   };
+
+  // --- Keyboard: Shift+O = the Operate button ---
+  // Works while this tab is in front; ignored while typing in a field,
+  // on key repeat, and within 1 s of the last press (OPERATE is a toggle).
+  // Safari on macOS has no Shift+O shortcut of its own.
+  let lastKeyOperAt = 0;
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== "KeyO" || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName))) return;
+    e.preventDefault();
+    if (e.repeat || Date.now() - lastKeyOperAt < 1000) return;
+    lastKeyOperAt = Date.now();
+    window.sendCmd("oper");
+    const btn = document.getElementById("btnOper");
+    if (btn) {
+      btn.classList.add("key-flash");
+      setTimeout(() => btn.classList.remove("key-flash"), 250);
+    }
+  });
 
   // Power on/off with confirmation and busy state
   window.sendPower = function (cmd) {
@@ -96,20 +123,195 @@
 
   function handlePowerResult(d) {
     clearPowerBusy();
-    const alertBar = document.getElementById("alertBar");
     const action = d.power_result === "power_on" ? "POWER ON" : "POWER OFF";
     if (d.status === "ok") {
-      alertBar.className = "alert-bar power-ok";
-      alertBar.textContent = `${action} command sent successfully`;
+      showNotice(`${action} command sent successfully`, "power-ok", 4000);
     } else {
-      alertBar.className = "alert-bar error";
-      alertBar.textContent = `${action} failed — check serial connection`;
+      showNotice(`${action} failed — check serial connection`, "error", 4000);
     }
-    // Clear the alert after 4 seconds
-    setTimeout(() => {
-      alertBar.className = "alert-bar clear";
-      alertBar.textContent = "";
-    }, 4000);
+  }
+
+  // --- Alert bar ---
+  // Order: a live alarm (STATUS) always shows; then a held notice (power
+  // result, amp_notice) for its few seconds; then a live warning; then the
+  // latest alarm / trip event (alarm_event, kept by the server) for 30 min.
+  let lastState = null;
+  let alertHoldUntil = 0;
+  const EVENT_SHOW_MS = 30 * 60 * 1000;
+
+  function setAlert(cls, text) {
+    const bar = document.getElementById("alertBar");
+    bar.className = `alert-bar ${cls}`;
+    bar.textContent = text;
+  }
+
+  function showNotice(text, cls, ms) {
+    const d = lastState || {};
+    if (!(d.error && d.error.trim())) setAlert(cls, text);
+    alertHoldUntil = Date.now() + ms;
+    setTimeout(renderAlert, ms + 50);
+  }
+
+  function eventText(ev) {
+    const when = new Date(ev.at * 1000).toLocaleTimeString([], { hour12: false });
+    const what = [ev.alarm, ev.message].filter(Boolean).join(" — ");
+    return `Last ${ev.kind} at ${when}: ${what || "amp left OPERATE"}`;
+  }
+
+  function renderAlert() {
+    const d = lastState || {};
+    const ev = d.alarm_event;
+    if (d.error && d.error.trim()) {
+      setAlert("error", d.error);
+    } else if (Date.now() < alertHoldUntil) {
+      // keep the notice
+    } else if (d.warnings && d.warnings.trim()) {
+      setAlert("warning", d.warnings);
+    } else if (ev && Date.now() - ev.at * 1000 < EVENT_SHOW_MS) {
+      setAlert("event", eventText(ev));
+    } else {
+      setAlert("clear", "");
+    }
+  }
+
+  // --- SWR text ---
+  // SWR arrives as text: " 1.25", " 0.00" in RX, and " inf " from 31 up
+  // (found by danweecc/SPE-dash). parseFloat(" inf ") is NaN, which used
+  // to draw as a green 1.0.
+  function swrValue(s) {
+    const t = String(s == null ? "" : s).trim().toLowerCase();
+    if (t.startsWith("inf")) return Infinity;
+    const v = parseFloat(t);
+    return isNaN(v) ? 0 : v;
+  }
+  function swrText(s) {
+    return swrValue(s) === Infinity ? "∞" : String(s == null ? "" : s).trim();
+  }
+
+  // --- Sound alerts (off until switched on; saved in this browser) ---
+  // Short Web Audio tones, no sound files. A browser plays audio only
+  // after a click or key on the page, so switching Sound on is that
+  // click; a page reloaded with Sound on arms itself on the first click
+  // or key anywhere. A phone may stop them while its screen is locked.
+  const Sound = (() => {
+    let ctx = null;
+    let on = false;
+    try { on = localStorage.getItem("spe.sound") === "on"; } catch (e) { /* private mode */ }
+    // [Hz, start s, length s, wave]
+    const PATTERNS = {
+      done:    [[660, 0, 0.12], [990, 0.15, 0.2]],
+      fail:    [[440, 0, 0.15], [330, 0.2, 0.3]],
+      standby: [[880, 0, 0.12], [660, 0.16, 0.12], [440, 0.32, 0.3]],
+      alarm:   [[1000, 0, 0.12, "square"], [1000, 0.22, 0.12, "square"],
+                [1000, 0.44, 0.12, "square"]],
+      warning: [[740, 0, 0.18, "triangle"]],
+      swr:     [[1320, 0, 0.08, "square"], [1320, 0.13, 0.08, "square"]],
+    };
+
+    function context() {
+      if (!ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        ctx = new AC();
+      }
+      if (ctx.state === "suspended") ctx.resume().then(render, () => {});
+      return ctx;
+    }
+
+    function tone(c, freq, at, len, wave) {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = wave || "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.2, at + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + len);
+      osc.connect(gain).connect(c.destination);
+      osc.start(at);
+      osc.stop(at + len + 0.02);
+    }
+
+    function play(name) {
+      if (!on || !PATTERNS[name]) return;
+      const c = context();
+      if (!c || c.state !== "running") return;
+      const t0 = c.currentTime + 0.02;
+      for (const [f, start, len, wave] of PATTERNS[name]) tone(c, f, t0 + start, len, wave);
+    }
+
+    function render() {
+      const el = document.getElementById("soundToggle");
+      if (!el) return;
+      const armed = ctx && ctx.state === "running";
+      el.textContent = !on ? "Sound off" : armed ? "Sound on" : "Sound on (click the page)";
+      el.classList.toggle("on", on);
+      el.title = on
+        ? "Sound alerts: high SWR in TX, a drop to STANDBY, alarms and warnings, a finished tune. Click to turn off."
+        : "Click to turn on sound alerts (high SWR in TX, a drop to STANDBY, alarms and warnings, a finished tune).";
+    }
+
+    function toggle() {
+      on = !on;
+      try { localStorage.setItem("spe.sound", on ? "on" : "off"); } catch (e) { /* private mode */ }
+      if (on) {
+        context();
+        setTimeout(() => play("done"), 60);    // so you hear it works
+      }
+      render();
+    }
+
+    function arm() {
+      if (on && (!ctx || ctx.state !== "running")) {
+        context();
+        setTimeout(render, 100);
+      }
+    }
+    document.addEventListener("pointerdown", arm, { passive: true });
+    document.addEventListener("keydown", arm);
+    document.addEventListener("DOMContentLoaded", () => {
+      const el = document.getElementById("soundToggle");
+      if (el) el.addEventListener("click", toggle);
+      render();
+    });
+    return { play };
+  })();
+
+  // What the alerts compare against. The first state after the page
+  // loads only sets the baseline, so a reload doesn't replay old alerts.
+  const SWR_ALERT = 2.0;               // SWR at or above this in TX
+  const QUIET_WARNINGS = ["POWER SWITCH HELD BY REMOTE"];  // shown, no sound
+  let lastOwnOperAt = 0;
+  let lastSwrAlertAt = 0;
+  const warningSoundAt = {};
+  // The orchestrator's tune / sweep, from tune_event: no "tune finished"
+  // from the TUNE LED while it runs (its own end events sound instead).
+  let orchSweep = false;
+  let orchBusyUntil = 0;
+
+  function soundAlerts(prev, d) {
+    if (!prev) return;
+    const now = Date.now();
+    if (d.error && d.error.trim() && d.error !== prev.error) {
+      Sound.play("alarm");
+    } else if (d.warnings && d.warnings.trim() && d.warnings !== prev.warnings
+               && !QUIET_WARNINGS.includes(d.warnings.trim())
+               && now - (warningSoundAt[d.warnings] || 0) > 10000) {
+      warningSoundAt[d.warnings] = now;
+      Sound.play("warning");
+    }
+    if (d.tx_status === "TX" && swrValue(d.swr) >= SWR_ALERT
+        && now - lastSwrAlertAt > 3000) {
+      lastSwrAlertAt = now;
+      Sound.play("swr");
+    }
+    const orchBusy = orchSweep || now < orchBusyUntil;
+    if (prev.op_status === "Oper" && d.op_status === "Stby"
+        && !orchBusy && now - lastOwnOperAt > 5000) {
+      Sound.play("standby");
+    }
+    if (prev.tune_active && !d.tune_active && !orchBusy) {
+      Sound.play("done");
+    }
   }
 
   // --- Model + power-level scaling ---
@@ -119,6 +321,7 @@
   const MODELS = {
     "13K": { name: "SPE 1.3K-FA", extraTemps: false },
     "15K": { name: "SPE 1.5K-FA", extraTemps: false },
+    "15T": { name: "SPE 1.5K-FA Taurus", extraTemps: false },
     "20K": { name: "SPE 2K-FA",   extraTemps: true  },
   };
   const MODEL_DEFAULT = { name: "SPE Expert", extraTemps: false };
@@ -142,6 +345,7 @@
       H: { maxW: 2000, ticks: ["0","400","800","1.0k","1.3k","1.6k","2.0k"] },
     },
   };
+  LEVELS["15T"] = LEVELS["15K"];       // Taurus: the 1.5K-FA's power levels
   // Fallback scale when neither model nor level has been heard from yet.
   const SCALE_DEFAULT = { maxW: 1500, ticks: ["0","250","500","750","1.0k","1.3k","1.5k"] };
 
@@ -199,29 +403,33 @@
     const pct = Math.min((pOut / currentScale.maxW) * 100, 100);
     document.getElementById("powerBar").style.width = pct + "%";
 
-    // SWR
-    const swr = parseFloat(d.swr) || 1;
-    const swrDisplay = swr > 0 ? `SWR: 1:${d.swr}` : "SWR: ---";
-    document.getElementById("swrDisplay").textContent = swrDisplay;
-    document.getElementById("valSWR").textContent = `1:${d.swr}`;
+    // SWR (0.00 in RX; ∞ from 31 up)
+    const swr = swrValue(d.swr);
+    document.getElementById("swrDisplay").textContent = `SWR: 1:${swrText(d.swr)}`;
+    document.getElementById("valSWR").textContent = `1:${swrText(d.swr)}`;
 
     // Drain, temp, voltage. The server stamps temperature_unit ("C"/"F")
-    // onto every state — the amp itself doesn't tell us which unit it
-    // reports in, so this comes from config.yaml on the Pi (or from the
-    // runtime UI toggle, which writes back to config.yaml).
+    // onto every state. STATUS doesn't carry it: with the setting on auto
+    // (temperature_unit_auto) the server reads it off the amp's home
+    // screen; otherwise it is fixed in config.yaml (or by the link below,
+    // which writes back to config.yaml).
     const unit = d.temperature_unit === "F" ? "F" : "C";
     document.getElementById("valDrain").textContent = d.drain;
     document.getElementById("valTemp").innerHTML = `${d.pa_temp}&deg;${unit}`;
     document.getElementById("valVolt").textContent = d.voltage;
 
-    // Update the °C/°F toggle label so it shows the *other* unit you'd
-    // switch to. Stash the current unit on the element so the click
-    // handler knows what to flip to.
+    // The unit link shows the setting a click switches to: auto → °C →
+    // °F → auto. Stash it on the element for the click handler.
     const toggle = document.getElementById("unitToggle");
     if (toggle) {
-      const other = unit === "C" ? "F" : "C";
-      toggle.textContent = `→ °${other}`;
-      toggle.dataset.next = other;
+      const mode = d.temperature_unit_auto ? "auto" : unit;
+      const next = { auto: "C", C: "F", F: "auto" }[mode];
+      toggle.textContent = next === "auto" ? "→ auto" : `→ °${next}`;
+      toggle.dataset.next = next;
+      toggle.title = (mode === "auto"
+        ? `Unit follows the amp's display (°${unit} now).`
+        : `Unit fixed to °${unit}.`)
+        + ` Click for ${next === "auto" ? "auto (follow the amp)" : "°" + next + " fixed"}.`;
     }
 
     // 2K-FA extra temps (only rendered if applyModel revealed the row)
@@ -250,21 +458,14 @@
     // Operate button highlight
     document.getElementById("btnOper").classList.toggle("active", d.op_status === "Oper");
 
-    // Alerts
-    const alertBar = document.getElementById("alertBar");
-    if (d.error && d.error.trim()) {
-      alertBar.className = "alert-bar error";
-      alertBar.textContent = d.error;
-    } else if (d.warnings && d.warnings.trim()) {
-      alertBar.className = "alert-bar warning";
-      alertBar.textContent = d.warnings;
-    } else {
-      alertBar.className = "alert-bar clear";
-      alertBar.textContent = "";
-    }
+    // Alerts: the bar, then the sounds (against the previous state)
+    const prev = lastState;
+    lastState = d;
+    renderAlert();
+    soundAlerts(prev, d);
 
-    // Draw gauges
-    drawGauge("gaugeSWR", parseFloat(d.swr) || 1, 1, 3.5, swrColors);
+    // Draw gauges (∞ pins the SWR needle at full scale)
+    drawGauge("gaugeSWR", swr > 0 ? swr : 1, 1, 3.5, swrColors);
     drawGauge("gaugeDrain", parseFloat(d.drain) || 0, 0, 60, drainColors);
     // Scale the temperature gauge by unit. 80°C ≈ 176°F so the Fahrenheit
     // dial gets a 0–180 range; warning thresholds in tempColors are
@@ -561,6 +762,17 @@
 
     if (phase === "STARTED" || phase === "SWEEP_STARTED") {
       isSweeping = true;
+    }
+    // Sounds: the end of a single tune or of a whole sweep (a sweep sends
+    // SUCCESS after every sub-band; only SWEEP_DONE / FAIL / ABORT end it).
+    if (phase === "SWEEP_STARTED") orchSweep = true;
+    if (phase === "STARTED" || phase === "SWEEP_STARTED") orchBusyUntil = Infinity;
+    const ended = phase === "SWEEP_DONE" || phase === "FAIL" || phase === "ABORT"
+      || (phase === "SUCCESS" && !orchSweep);
+    if (ended) {
+      Sound.play(phase === "FAIL" || phase === "ABORT" ? "fail" : "done");
+      orchSweep = false;
+      orchBusyUntil = Date.now() + 3000;   // the LED-off state may still follow
     }
 
     setSweepUI({ phase, message });

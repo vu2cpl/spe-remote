@@ -653,6 +653,16 @@ class TuneOrchestrator:
             if problem:
                 return self._cycle_fail(problem, fatal=True)
 
+            # ----- No TUNE on a SET menu page ----------------------
+            # On a menu page the amp's keys do other things: on MANUAL
+            # TUNE, TUNE while transmitting saves L/C to the sub-band
+            # (danweecc/SPE-dash). getattr: test fakes may lack it.
+            if (getattr(self.serial, "last_menu_open", False)
+                    and self.serial.last_rcu_age <= RCU_STALE_TIMEOUT):
+                return self._cycle_fail(
+                    "a SET menu is open on the amp; close it (DISPLAY) "
+                    "and start again", fatal=True)
+
             # ----- Send TUNE keycode, wait for LED ------------------
             self.serial.send_command("tune")
             self._status("TUNE_SENT", f"waiting up to {TUNE_ENTRY_TIMEOUT}s "

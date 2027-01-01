@@ -921,6 +921,35 @@ async def t45_stop_mid_tune_restores_operate():
           and serial.state.op_status == "Oper", str(phases))
 
 
+async def t46_menu_open_no_tune():
+    """A SET menu open on the amp: no TUNE key, no carrier, the sweep
+    stops with one FAIL that says why, and OPERATE comes back."""
+    orch, serial, radio, phases = make(op_status="Oper")
+    serial.last_menu_open = True
+    seen = []
+    real = serial.send_command
+
+    def send(cmd):
+        seen.append(cmd)
+        real(cmd)
+    serial.send_command = send
+    ok = await orch.tune_band("20m")
+    ns = names(phases)
+    check("t46 sweep refused", not ok and "tune" not in seen
+          and ("carrier", True) not in radio.calls, f"{seen} {radio.calls}")
+    check("t46 one FAIL, last, names the menu", ns.count("FAIL") == 1
+          and ns[-1] == "FAIL" and "SET menu" in phases[-1][1], str(phases[-1]))
+    check("t46 OPERATE restored", "OPER_RESTORED" in ns
+          and serial.state.op_status == "Oper", str(ns))
+
+    # The same flag from a display frame that is long gone doesn't count.
+    orch, serial, radio, phases = make()
+    serial.last_menu_open, serial.last_rcu_age = True, 99.0
+    await orch.tune_single()
+    check("t46 stale menu flag: the frame check fails first, not the menu",
+          "SET menu" not in " ".join(m for _, m in phases), str(phases[-2:]))
+
+
 async def main():
     for t in (t1_sweep_operate_restore, t2_sweep_already_stby,
               t3_radio_rules_override, t4_auto_band, t5_stby_switch_fails,
@@ -948,7 +977,8 @@ async def main():
               t40_input_changes_mid_carrier, t41_other_radio_kind,
               t42_input_named_before_band,
               t43_operate_restored_after_amp_leaves_tune,
-              t44_amp_never_leaves_tune, t45_stop_mid_tune_restores_operate):
+              t44_amp_never_leaves_tune, t45_stop_mid_tune_restores_operate,
+              t46_menu_open_no_tune):
         await t()
     print()
     if FAILURES:

@@ -34,11 +34,13 @@ polling:
                              # (stalled USB write, 2026-12-06). 0 = off (both).
 
 amp:
-  # Must match the unit selected on the SPE front-panel setup menu —
-  # the protocol returns temperatures unit-less, so the server has to be
-  # told which unit they're in. Web client uses this to render °C / °F
-  # and to scale the temperature gauge.
-  temperature_unit: C    # C or F
+  # The unit the amp reports temperatures in. STATUS gives them unit-less;
+  # the amp's home screen shows the unit (29°C), so "auto" follows the
+  # screen (°C until it has been seen). C or F fixes it, for a screen the
+  # server can't read. The web page's unit link switches auto / C / F and
+  # writes the choice back here. Web client uses it to render °C / °F and
+  # to scale the temperature gauge.
+  temperature_unit: auto    # auto, C or F
 
 # Which radio drives the orchestrated TUNE + band sweep:
 #   flex  → FlexRadio 6000 over SmartSDR (the `flex:` section below)

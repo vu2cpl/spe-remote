@@ -13,6 +13,8 @@
   <div class="status-bar">
     <div class="status-dot" id="statusDot"></div>
     <span id="statusText">Disconnected</span>
+    <!-- Sound alerts, off by default; the choice is kept in this browser. -->
+    <button class="sound-toggle" id="soundToggle" type="button">Sound off</button>
   </div>
 
   <!-- New-release notice. Filled from GET /api/update (the server's cached
@@ -81,7 +83,7 @@
 
   <!-- Controls -->
   <div class="controls">
-    <button class="btn" id="btnOper" onclick="sendCmd('oper')">Operate</button>
+    <button class="btn" id="btnOper" onclick="sendCmd('oper')" title="Operate / Standby (key: Shift+O)">Operate</button>
     <button class="btn" id="btnAnt" onclick="sendCmd('antenna')">ANT</button>
     <button class="btn" id="btnTune" onclick="sendCmd('tune')">TUNE</button>
     <button class="btn" id="btnInput" onclick="sendCmd('input')">INPUT</button>

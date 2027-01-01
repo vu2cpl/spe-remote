@@ -18,6 +18,8 @@ A modern Python 3 remote control server for **SPE Expert** HF amplifiers (1.3K-F
 - **Mixed-client broadcast** — text JSON for browsers, binary frames for RCU-capable clients, same socket
 - **Raw-TCP pass-through (optional)** — apps written for a directly attached amp (AetherSDR in ser2net raw mode, SPE's own software through a virtual COM port) connect to port 4002 and speak the amp's binary protocol. The server answers them from its own polls and forwards their commands, so the serial port keeps one owner and every WebSocket client keeps working — see [Raw TCP Pass-through](#raw-tcp-pass-through)
 - **Real-time gauges** — SWR, drain current, PA temperature, voltage with canvas-based arc gauges
+- **Reads the amp's own display** — the server takes the °C / °F unit off the home screen (`amp.temperature_unit: auto`), sees when a SET menu page is open, and keeps what the screen says. With a menu open the band sweep won't press TUNE, and an OPERATE from STANDBY that the amp ignores gets one DISPLAY key (which leaves the menu) and one more OPERATE, or a clear "OPERATE refused" message. Ideas from [danweecc/SPE-dash](https://github.com/danweecc/SPE-dash)
+- **Alarm latch and trip log** — an alarm that is in the amp's STATUS for only a moment is kept (`alarm_event`) until a newer one replaces it. When the amp leaves OPERATE with no command from any client, the server reads the display for 3 s and logs one line with what it said (e.g. `CAT ERROR`)
 - **Responsive** — works on desktop, tablet, and mobile
 - **Auto-reconnect** — WebSocket and serial both reconnect automatically on failure
 - **Threaded reader + async writer** — blocking reads survive USB-serial poll glitches that crash `serial_asyncio`
@@ -77,8 +79,10 @@ The web client displays:
 - SWR, drain current, temperature, and voltage gauges
 - TX/RX status indicator (red pulse during TX, green during RX)
 - Band, antenna, input, and power level information
-- Warning and error alerts from the amplifier
-- Control buttons: Operate, ANT, TUNE, INPUT, POWER, BAND +/−
+- Warning and error alerts from the amplifier, then server notices (e.g. "OPERATE refused: the amp stayed in STANDBY"), then the last alarm or trip with its time and cause for 30 minutes. SWR from 31 up shows as **1:∞** with the needle at full scale (the amp sends ` inf `)
+- Control buttons: Operate, ANT, TUNE, INPUT, POWER, BAND +/−. **Shift+O** presses Operate while the page is in front (not while typing in a field)
+- A **Sound** switch next to the connection status, off until you switch it on (kept in that browser). Short tones for: SWR 2.0 or more in TX, a drop to STANDBY that this page didn't ask for, a new alarm or warning, and the end of a tune or sweep (another tone for a failure). The browser needs one click on the page before it plays sound, so the switch itself is that click; a page reloaded with Sound on arms itself on the first click or key. A phone may stop the sound while its screen is locked
+- A unit link by the PA Temp gauge: **→ °C**, **→ °F** or **→ auto** (see below)
 - A **new-release banner** under the status line when GitHub has a newer spe-remote release than the one running (see [Updating](#7-updating))
 
 ## Requirements
@@ -172,7 +176,7 @@ polling:
                          # backs off to 60 s); 0 = off
 
 amp:
-  temperature_unit: C    # Must match the SPE setup-menu unit (C or F)
+  temperature_unit: auto # auto = read off the amp's display; C or F fixes it
 
 # Optional — only needed if you want orchestrated TUNE + band sweep.
 # When `enabled: false` (the default), spe-remote runs exactly as before.
@@ -212,9 +216,9 @@ logging:
   level: INFO
 ```
 
-> **Temperature unit:** the SPE protocol returns temperatures unit-less — the amp doesn't tell us whether 33 means 33 °C or 33 °F. Set `amp.temperature_unit` to whichever your front-panel setup menu is configured for. The server stamps it onto every state update so the web client renders the correct symbol and scales the temperature gauge accordingly (0–80 in °C mode, 0–180 in °F mode).
+> **Temperature unit:** the STATUS frame gives temperatures unit-less — it doesn't say whether 33 means 33 °C or 33 °F. The amp's home screen does (`29°C` at the end of its bottom row), so with `amp.temperature_unit: auto` (the default) the server reads the unit from there, starting from °C until it has seen the screen. `C` or `F` fixes the unit instead, for a screen layout the server can't read (it checks the 1.3K / 1.5K layout). The server stamps the unit onto every state update (`temperature_unit`, with `temperature_unit_auto` saying which way it was set) so the web client renders the correct symbol and scales the temperature gauge (0–80 in °C mode, 0–180 in °F mode). Idea from [danweecc/SPE-dash](https://github.com/danweecc/SPE-dash), which found the unit on the screen.
 >
-> You can also flip it from the dashboard: there's a tiny **`→ °F`** / **`→ °C`** toggle next to the PA Temp gauge label. Clicking it sends `set_temp_unit:F` (or `:C`) over the WebSocket, the server updates in memory, **rewrites the line in `config.yaml`** so it survives restarts, and broadcasts the change to every connected client (browser + Node-RED + MacExpert) within a second. No SSH, no `systemctl restart`.
+> You can also set it from the dashboard: the small link next to the PA Temp gauge label shows what a click switches to, **`→ °C`**, **`→ °F`** or **`→ auto`**. Clicking it sends `set_temp_unit:C` (or `:F`, `:auto`) over the WebSocket, the server updates in memory, **rewrites the line in its config file** so it survives restarts, and broadcasts the change to every connected client (browser + Node-RED + MacExpert) within a second. No SSH, no `systemctl restart`.
 
 **Finding your serial port:**
 
@@ -433,6 +437,7 @@ A sweep of a limited band only visits the manual's sub-band centres inside the r
 - **One rig per Pi.** spe-remote talks to one Flex; multi-rig setups need separate config / Pi.
 - **Operator picks the antenna; the radio picks the band.** Per the SPE manual's procedure the antenna is chosen with `[ANT]` before the sweep — spe-remote never touches antenna selection. The band, though, follows the radio: the slice freq is mapped to its ham band and *that* band is swept, overriding a stale menu pick with a note instead of refusing (the antenna on the amp follows the radio, so the radio's band is always the safe one to tune). The explicit pick is only trusted when the radio's band can't be read. STBY/OPERATE is handled for you — the amp is dropped to STBY for the sweep and OPERATE is restored afterwards iff it was on when the sweep started. The bundled web dashboard's band picker also auto-follows the amp's band (which tracks the radio via CAT).
 - **Tunes in CW regardless of the operating mode.** The slice is switched to CW for the duration of the tune (and the original mode restored with the VFO afterwards): CW keys its carrier exactly on the dial freq, while DIGU/DIGL (and RTTY) carry a TX offset that, near a band edge, pushes the actual carrier out of band — where the Flex refuses to key and the cycle fails. Operator-observed on DIGU; automated from their own workaround ("switch to CW and tune").
+- **No TUNE with a SET menu open.** On a menu page the amp's keys do other things (on MANUAL TUNE, TUNE while transmitting saves L/C to the sub-band), so the sweep stops with "a SET menu is open on the amp" instead of pressing TUNE. The menu test is the display's indicator bit (found by danweecc/SPE-dash on a 1.3K-FA) *and* the home table being absent, so a firmware where the bit means something else can't stop a sweep on the home screen.
 - **Ethernet interlock not used.** SmartSDR's `interlock create type=AMP` is rejected by older firmware (1.4.0.0 in our test rig); direct `transmit tune on` works fine without it. Re-evaluate when newer firmware is in play.
 
 ## Raw TCP Pass-through
@@ -555,7 +560,7 @@ The amplifier returns a 67-character ASCII comma-separated status string with 19
 
 | Field | Contents |
 |-------|----------|
-| ID | `20K` (2K-FA) or `13K` (1.3K-FA) |
+| ID | `13K` (1.3K-FA), `15K` (1.5K-FA), `15T` (1.5K-FA Taurus) or `20K` (2K-FA) |
 | Standby/Operate | `S` or `O` |
 | RX/TX | `R` or `T` |
 | Memory Bank | `A`, `B`, or `x` |
@@ -565,8 +570,8 @@ The amplifier returns a 67-character ASCII comma-separated status string with 19
 | RX Antenna | Antenna number or `0r` |
 | Power Level | `L`, `M`, or `H` |
 | Output Power | Watts (4 chars) |
-| SWR ATU | VSWR before ATU |
-| SWR ANT | VSWR at antenna |
+| SWR ATU | VSWR before ATU (` inf ` from 31 up) |
+| SWR ANT | VSWR at antenna (` inf ` from 31 up) |
 | V PA | Supply voltage |
 | I PA | Drain current |
 | Temp (upper) | Heatsink temp °C |
@@ -575,9 +580,11 @@ The amplifier returns a 67-character ASCII comma-separated status string with 19
 | Warnings | Single char code (see below) |
 | Alarms | Single char code (see below) |
 
-**Warning codes:** `M`=Alarm, `A`=No antenna, `S`=SWR, `B`=No band, `P`=Power limit, `O`=Overheat, `Y`=ATU N/A, `W`=Tune no power, `K`=ATU bypass, `R`=Remote hold, `T`=Combiner heat, `C`=Combiner fault, `N`=None
+**Warning codes:** `M`=Alarm, `A`=No antenna, `S`=SWR, `B`=No band, `P`=Power limit, `O`=Overheat, `Y`=ATU N/A, `W`=Tune no power, `K`=ATU bypass, `R`=Remote hold, `T`=Combiner heat, `C`=Combiner fault, `2`=SO2R antenna selection error (1.3K-FA firmware 09_11_21_B_V3), `N`=None
 
 **Alarm codes:** `S`=SWR limit, `A`=Amp protection, `D`=Overdrive, `H`=Excess heat, `C`=Combiner fault, `N`=None
+
+A letter not in these lists is passed on as `WARNING x` / `ALARM x` rather than dropped. (The `15T` ID, warning `2`, ` inf ` and unknown letters came from [danweecc/SPE-dash](https://github.com/danweecc/SPE-dash)'s protocol notes.)
 
 ## RCU (Remote Control Unit) Mode
 
@@ -589,6 +596,7 @@ RCU is a streaming mode that mirrors the amplifier's front-panel LCD display ove
 2. A background task cycles `RCU_OFF` → `RCU_ON` every 500 ms to keep the stream alive — the amp sometimes stops emitting after a long quiet period.
 3. A quiet-flush task force-terminates any half-received RCU frame after 300 ms of silence so static screens (no display changes) still emit their final frame.
 4. Incoming RCU frame payloads are passed to the registered `on_rcu_frame` callback, which broadcasts them as **binary** WebSocket messages.
+5. The server itself reads a few things off each frame (`spe/protocol.py`): payload byte 4's active-low indicators (bit `0x40` clear = TUNE LED on, bit `0x20` clear = a SET menu page is open), the input and CAT type on the home screen, the °C / °F glyph at the end of its bottom row, and the screen text for the trip log. On a 1.5K-FA the home screens read `F8` (STANDBY) and `E8` (OPERATE), as SPE-dash found on a 1.3K-FA; a menu page's value (`D8` on the 1.3K-FA) is logged as `Amp display: SET menu open (indicator byte ..)` when one opens.
 
 ### Why Two Frame Types?
 
@@ -696,6 +704,8 @@ spe-remote/
 │   ├── serial_handler.py          # Thread reader + asyncio writer, CSV+RCU framing
 │   ├── websocket_handler.py       # Multi-client text+binary broadcast + keepalive
 │   ├── tcp_passthrough.py         # Optional raw-TCP port speaking the amp's own protocol
+│   ├── trip_watch.py              # Alarm latch + trip log (reads the screen after a drop)
+│   ├── operate_guard.py           # OPERATE failsafe for a SET menu left open
 │   └── app.py                     # Tornado app, no-cache static handler, /api/update
 ├── tests/                         # No-hardware tests: python3 tests/<file>.py
 ├── web/                           # Bundled browser dashboard (text JSON only)
@@ -722,7 +732,7 @@ Connect to `ws://<host>:8888/ws`
 
 A browser may only connect from a page served by this server: an upgrade whose `Origin` host differs from the request's `Host` gets **403**. Without that check, any web page open in a browser on the LAN could power the amp on or key a tune. Native clients and Node-RED send no `Origin` and connect as before. A dashboard on another port (e.g. Node-RED's `:1880`) must go through its own server-side WebSocket client rather than connect from the browser.
 
-The socket carries **four** kinds of server-to-client messages: JSON state updates (text), JSON power-action results (text), raw RCU LCD frames (binary), and a JSON presence heartbeat (text). Clients that don't care about RCU should ignore binary messages.
+The socket carries **five** kinds of server-to-client messages besides the tune / radio-config ones: JSON state updates (text), JSON power-action results (text), raw RCU LCD frames (binary), a JSON presence heartbeat (text) and JSON notices (text). Clients that don't care about RCU should ignore binary messages. Only a state has an `op_status` key, so a client can tell them apart by their keys and should ignore any it doesn't know.
 
 ### Server → Client
 
@@ -748,14 +758,28 @@ The socket carries **four** kinds of server-to-client messages: JSON state updat
   "pa_temp_lower": "24",
   "pa_temp_combiner": "23",
   "temperature_unit": "C",
+  "temperature_unit_auto": true,
   "warnings": "",
-  "error": ""
+  "error": "",
+  "tune_active": false,
+  "alarm_event": {
+    "at": 1798779086.7,
+    "kind": "trip",
+    "alarm": "",
+    "warnings": [],
+    "message": "CAT ERROR",
+    "screen": ["CAT ERROR | Standby"]
+  }
 }
 ```
 
-`model` is the amp's own ID code: `"13K"` (Expert 1.3K-FA), `"15K"` (1.5K-FA), or `"20K"` (2K-FA). The web client uses it to set the page header, scale the power bar (1500 W vs 2000 W), and show the lower-heatsink + combiner temps that only the 2K-FA reports. Empty string = unknown/not yet received.
+`model_id` is the amp's own ID code: `"13K"` (Expert 1.3K-FA), `"15K"` (1.5K-FA), `"15T"` (1.5K-FA Taurus) or `"20K"` (2K-FA). The web client uses it to set the page header, scale the power bar (1500 W vs 2000 W), and show the lower-heatsink + combiner temps that only the 2K-FA reports. Empty string = unknown/not yet received.
 
 `p_out_avg` and `p_out_peak` are server-side derivations of `p_out` (floats, watts), added so clients can offer RAW / AVG / PEAK meter modes without each re-implementing the ballistics. `p_out_avg` is an EMA (α=0.15, ~1 s settle at the 25 Hz TX poll); `p_out_peak` is a peak-hold that pins the highest sample for ~2.5 s then decays back toward the live reading at a constant 600 W/s. Both reset (no smoothing/hold carried over) across an op/tx transition so a fresh transmission isn't dragged by the prior idle reading. **`p_out_peak` is a *sampled* peak, not true envelope PEP** — at 25 Hz any RF peak narrower than ~40 ms can be missed; it catches sustained voice/CW crests, not short spikes. Raw `p_out` is untouched, so existing consumers are unaffected.
+
+`swr` / `aswr` are the amp's text: `" 0.00"` in receive, and `" inf "` from 31 up. `warnings` / `error` are the texts for the STATUS letters (`""` for none, `"WARNING x"` / `"ALARM x"` for a letter not in the table). `temperature_unit_auto` is `true` while `temperature_unit` is read off the amp's display, `false` when the config or `set_temp_unit` fixed it. `tune_active` is the front-panel TUNE LED.
+
+`alarm_event` is the latest alarm or trip since the server started, kept until a newer one replaces it (`null` before the first), so a client can still show an alarm that was in STATUS for a moment. `kind` is `"alarm"` (an alarm letter came, possibly with a drop to STANDBY) or `"trip"` (the amp left OPERATE with no command from any client and the screen had a message); `at` is epoch seconds, `message` what the screen said beyond its fixed layout, `screen` the display lines seen (up to 4 screens, rows joined with ` | `). A drop to STANDBY is not a trip when a client sent OPERATE or OFF in the 5 s before (an OPERATE that put the amp *into* OPERATE doesn't count) or TUNE in the 20 s before, when the TUNE LED is on, in the first 30 s after the amp came on, or when the amp stops answering (switched off). A drop with no alarm and no message on the screen is only logged, as it is most likely the front-panel key. Rules from [danweecc/SPE-dash](https://github.com/danweecc/SPE-dash).
 
 **2. Power action result (text JSON, sent after `power_on` / `power_off`):**
 
@@ -785,6 +809,18 @@ The payload is the raw bytes **after** the `AA AA AA 6A` sync+marker — i.e. th
 
 `serial` says whether the **amplifier is replying**, not whether the USB cable is plugged in: `"up"` if a state frame or an RCU frame arrived within `polling.amp_alive_threshold` seconds (default 3), else `"down"`. The USB-serial port stays open while the amp is powered off, so this is the only message that tells a client the amp is off.
 
+**5. Notice (text JSON, when the server has something to tell the operator):**
+
+```json
+{
+  "amp_notice": "OPERATE refused: the amp stayed in STANDBY",
+  "level": "warning",
+  "ts": 1798779086.7
+}
+```
+
+Sent by the OPERATE failsafe (below): `"info"` when it pressed DISPLAY to leave a SET menu and sent OPERATE again, `"warning"` when the amp still stayed in STANDBY.
+
 **Use `serial` for your ON/OFF indication, not the arrival of a state message.** A client that shows "amp on" whenever it holds a state will show a false ON after the amp is switched off, and a power *toggle* built on that will send `power_off` when the operator wants `power_on`.
 
 **At connect** the server sends a new client:
@@ -806,7 +842,7 @@ Clients send bare command names as WebSocket text messages. The server dispatche
 |----------------|---------------------------------|
 | `power_on`     | Power ON via DTR toggle         |
 | `power_off`    | Power OFF via serial cmd 0x0A   |
-| `oper`         | Toggle Operate/Standby          |
+| `oper`         | Toggle Operate/Standby. From STANDBY it goes through the failsafe: if the amp is still in STANDBY after 2.5 s and its display shows a SET menu, the server presses DISPLAY once, waits 0.8 s and sends OPERATE once more; if it still doesn't take, every client gets the notice "OPERATE refused: the amp stayed in STANDBY". A second `oper` during that check is ignored (it's a toggle). Not during a tune, and never for a press to STANDBY. From danweecc/SPE-dash |
 | `antenna`      | Cycle TX antenna                |
 | `input`        | Toggle input port               |
 | `tune`         | Start ATU tuning                |
@@ -826,7 +862,7 @@ Clients send bare command names as WebSocket text messages. The server dispatche
 | `rcu_off`      | Disable RCU LCD mirror stream   |
 | `backlight_on` | Backlight on                    |
 | `backlight_off`| Backlight off                   |
-| `set_temp_unit:C` / `:F` | Switch temperature display unit live; persisted to `config.yaml` |
+| `set_temp_unit:auto` / `:C` / `:F` | Temperature unit: read off the amp's display, or fixed; applied live and written to the config file the server was started with |
 
 > **Alias:** `gain` is kept as an alias for `power_level` for backward compatibility with the original OH2GEK client.
 
@@ -911,6 +947,7 @@ The dashboard's new-release banner reads the server's cached release check from 
 - **Native macOS companion app**: MacExpert — Swift client that decodes RCU binary frames to render a pixel-accurate LCD mirror, shares the WebSocket command contract with the bundled web client
 - **Raw-TCP pass-through**: Vinod VU3ESV/LB9KJ — the design follows his raw-TCP emulation in [VU3ESV/LP-100A-Server#4](https://github.com/VU3ESV/LP-100A-Server/pull/4)
 - **Contributions**: Vinod VU3ESV/LB9KJ — the interactive configurator and update flow, Flex on-demand connect, multi-radio SunSDR/TCI tune, the cross-origin WebSocket fix, the Caddy TLS guide, the raw-TCP pass-through and the write-stall freeze fix (PRs #1–#8)
+- **Display findings and ideas**: [danweecc/SPE-dash](https://github.com/danweecc/SPE-dash) (MIT) — the SET-menu indicator bit and the OPERATE failsafe, the °C / °F glyph on the home screen, the alarm latch and trip-capture rules, the `15T` ID, warning `2`, ` inf ` SWR, and the idea of sound alerts and an OPERATE key on the dashboard. SPE-dash in turn credits spe-remote and VU3ESV's fork for RCU_ON and the TUNE LED bit
 - **Protocol reference**: SPE Application Programmer's Guide Rev 1.1 for Expert 1.3K-FA / 2K-FA (RCU commands reverse-engineered from KTerm)
 
 ## License

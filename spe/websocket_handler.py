@@ -20,6 +20,7 @@ class AmplifierWebSocket(tornado.websocket.WebSocketHandler):
     _power_controller = None
     _tune_orchestrator = None
     _radio_controller = None
+    _operate_guard = None
     _app_config = None
     _config_path = "config.yaml"
     _last_json = ""
@@ -32,8 +33,10 @@ class AmplifierWebSocket(tornado.websocket.WebSocketHandler):
                   tune_orchestrator=None, radio_controller=None,
                   app_config=None, config_path="config.yaml",
                   heartbeat: float = 15.0,
-                  amp_alive_threshold: float = 3.0) -> None:
+                  amp_alive_threshold: float = 3.0,
+                  operate_guard=None) -> None:
         cls._serial_handler = serial_handler
+        cls._operate_guard = operate_guard
         cls._power_controller = power_controller
         cls._tune_orchestrator = tune_orchestrator
         cls._radio_controller = radio_controller
@@ -168,15 +171,22 @@ class AmplifierWebSocket(tornado.websocket.WebSocketHandler):
             tornado.ioloop.IOLoop.current().spawn_callback(
                 self._handle_set_radio_config, payload
             )
+        elif message == "oper" and self._operate_guard:
+            # OPERATE from STANDBY goes through the failsafe for a SET
+            # menu left open on the amp (spe/operate_guard.py); to
+            # STANDBY it is sent as is.
+            self._operate_guard.request()
         elif message.startswith("set_temp_unit:") and self._serial_handler:
-            # Live temperature-unit toggle. Example payloads: "set_temp_unit:F"
-            # or "set_temp_unit:C". Updates in-memory unit on the handler
+            # Live temperature-unit setting: "set_temp_unit:auto" (follow
+            # the amp's screen), ":C" or ":F" (fixed). Updates the handler
             # (so it stamps every subsequent state) and persists to
             # config.yaml so the choice survives restarts.
             from spe.config import persist_temperature_unit
             requested = message.split(":", 1)[1].strip()
             applied = self._serial_handler.set_temperature_unit(requested)
-            persist_temperature_unit(applied)
+            # The config file the server was started with, not whatever
+            # config.yaml is in the working folder.
+            persist_temperature_unit(applied, self._config_path)
         elif self._serial_handler:
             self._serial_handler.send_command(message)
 
@@ -419,6 +429,18 @@ class AmplifierWebSocket(tornado.websocket.WebSocketHandler):
             "ts": time.time(),
         })
         cls.broadcast_raw(msg)
+
+    @classmethod
+    def broadcast_notice(cls, text: str, level: str = "info") -> None:
+        """A one-line message for the operator, e.g. "OPERATE refused: the
+        amp stayed in STANDBY": {"amp_notice": text, "level": "info" |
+        "warning", "ts": ts}. Clients that don't know it ignore it (no
+        op_status key, so it is never taken for a state)."""
+        cls.broadcast_raw(json.dumps({
+            "amp_notice": text,
+            "level": level,
+            "ts": time.time(),
+        }))
 
     @classmethod
     def presence_json(cls, alive: bool) -> str:
