@@ -208,8 +208,8 @@ def indicator_tune_led(payload: bytes) -> bool | None:
 def menu_page_open(payload: bytes) -> bool:
     """True when a SET menu page is open on the amp: payload byte 4 bit
     0x20 clear (SPE-dash, captured on a 1.3K-FA: menu ``D8``, STANDBY
-    ``F8``, OPERATE ``E8``; a 1.5K-FA showed the same ``F8`` / ``E8`` on
-    its home screens) *and* the home screen is not shown. The second
+    ``F8``, OPERATE ``E8``; a 1.5K-FA showed the same ``D8`` / ``F8`` /
+    ``E8`` on 2027-01-01) *and* the home screen is not shown. The second
     test guards against the bit meaning something else on a firmware
     nobody has checked: a screen with the home table is never a menu."""
     if len(payload) <= 4 or payload[4] & _IND_MENU:

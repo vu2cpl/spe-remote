@@ -596,7 +596,7 @@ RCU is a streaming mode that mirrors the amplifier's front-panel LCD display ove
 2. A background task cycles `RCU_OFF` → `RCU_ON` every 500 ms to keep the stream alive — the amp sometimes stops emitting after a long quiet period.
 3. A quiet-flush task force-terminates any half-received RCU frame after 300 ms of silence so static screens (no display changes) still emit their final frame.
 4. Incoming RCU frame payloads are passed to the registered `on_rcu_frame` callback, which broadcasts them as **binary** WebSocket messages.
-5. The server itself reads a few things off each frame (`spe/protocol.py`): payload byte 4's active-low indicators (bit `0x40` clear = TUNE LED on, bit `0x20` clear = a SET menu page is open), the input and CAT type on the home screen, the °C / °F glyph at the end of its bottom row, and the screen text for the trip log. On a 1.5K-FA the home screens read `F8` (STANDBY) and `E8` (OPERATE), as SPE-dash found on a 1.3K-FA; a menu page's value (`D8` on the 1.3K-FA) is logged as `Amp display: SET menu open (indicator byte ..)` when one opens.
+5. The server itself reads a few things off each frame (`spe/protocol.py`): payload byte 4's active-low indicators (bit `0x40` clear = TUNE LED on, bit `0x20` clear = a SET menu page is open), the input and CAT type on the home screen, the °C / °F glyph at the end of its bottom row, and the screen text for the trip log. On a 1.5K-FA the home screens read `F8` (STANDBY) and `E8` (OPERATE) and a SET menu page `D8`, as SPE-dash found on a 1.3K-FA. The log says `Amp display: SET menu open (indicator byte D8)` / `closed` when one opens and closes.
 
 ### Why Two Frame Types?
 
